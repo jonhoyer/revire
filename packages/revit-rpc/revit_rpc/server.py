@@ -7,6 +7,7 @@ import os
 import queue
 import random
 import shutil
+import socket
 import string
 import sys
 import tempfile
@@ -25,15 +26,72 @@ from .utils import _get_clean_traceback, ensure_valid_std_streams
 
 HOST = "127.0.0.1"
 PORT = 9001
+DEFAULT_PORT_SCAN_COUNT = 10
 
 _queue = queue.Queue()
 
 _bridge_handler = None
 _bridge_event = None
 _httpd = None
+_active_port = None
 _server_token = None
+_host_metadata = {
+    "version": None,
+    "document": None,
+}
 
 _interactive_namespace = {"__builtins__": builtins}
+
+
+class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that prevents duplicate port binding on Windows so port auto-increment works reliably."""
+
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self):
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        return super().server_bind()
+
+
+def _update_host_metadata(uiapp):
+    """Capture Revit version and active document title on the main thread for `/info` discovery."""
+    if not REVIT_API_AVAILABLE or uiapp is None:
+        return
+    try:
+        app = getattr(uiapp, "Application", uiapp)
+        ver = getattr(app, "VersionNumber", None) or getattr(app, "VersionName", None)
+        if ver is not None:
+            _host_metadata["version"] = str(ver)
+    except Exception:
+        pass
+    try:
+        uidoc = getattr(uiapp, "ActiveUIDocument", None)
+        doc = getattr(uidoc, "Document", None) if uidoc else None
+        if doc is not None:
+            _host_metadata["document"] = str(getattr(doc, "Title", None) or "") or None
+        else:
+            _host_metadata["document"] = None
+    except Exception:
+        pass
+
+
+def _build_info_payload(server_port=None):
+    py_ver, plat = get_local_runtime_info()
+    return {
+        "status": "success",
+        "service": "revit-rpc",
+        "port": int(server_port or _active_port or PORT),
+        "pid": os.getpid(),
+        "version": _host_metadata.get("version"),
+        "document": _host_metadata.get("document"),
+        "python_version": py_ver,
+        "platform": plat,
+        "cache_root": get_server_cache_root(),
+    }
 
 
 def get_server_cache_root(override=None):
@@ -89,6 +147,7 @@ def _setup_sys_variables(uiapp, files=None):
     setattr(builtins, "__revit__", None)
 
     if REVIT_API_AVAILABLE and uiapp is not None:
+        _update_host_metadata(uiapp)
         setattr(builtins, "__revit__", uiapp)
         setattr(builtins, "app", getattr(uiapp, "Application", uiapp))
         uidoc = getattr(uiapp, "ActiveUIDocument", None)
@@ -489,16 +548,8 @@ class _RPCHandler(BaseHTTPRequestHandler):
                 self._respond(_handle_stage_request(request))
             elif self.path == "/info":
                 self._read_json()
-                py_ver, plat = get_local_runtime_info()
-                self._respond(
-                    {
-                        "status": "success",
-                        "python_version": py_ver,
-                        "platform": plat,
-                        "cache_root": get_server_cache_root(),
-                        "pid": os.getpid(),
-                    }
-                )
+                srv_port = getattr(self.server, "server_address", (None, None))[1]
+                self._respond(_build_info_payload(server_port=srv_port))
             else:
                 length = int(self.headers.get("Content-Length", 0) or 0)
                 if length:
@@ -512,16 +563,8 @@ class _RPCHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
         if self.path == "/info":
-            py_ver, plat = get_local_runtime_info()
-            self._respond(
-                {
-                    "status": "success",
-                    "python_version": py_ver,
-                    "platform": plat,
-                    "cache_root": get_server_cache_root(),
-                    "pid": os.getpid(),
-                }
-            )
+            srv_port = getattr(self.server, "server_address", (None, None))[1]
+            self._respond(_build_info_payload(server_port=srv_port))
             return
         self.send_response(404)
         self.end_headers()
@@ -529,7 +572,7 @@ class _RPCHandler(BaseHTTPRequestHandler):
 
 def _cleanup_server(sender=None, args=None):
     """Gracefully shut down the server and dispose Revit handles when Revit closes."""
-    global _httpd, _bridge_event
+    global _httpd, _bridge_event, _active_port
 
     if _httpd is not None:
         try:
@@ -538,6 +581,7 @@ def _cleanup_server(sender=None, args=None):
         except Exception:
             pass
         _httpd = None
+    _active_port = None
 
     if _bridge_event is not None:
         try:
@@ -547,23 +591,61 @@ def _cleanup_server(sender=None, args=None):
         _bridge_event = None
 
 
-def _serve(host, port):
-    global _httpd
-    h = host or HOST
-    p = port or PORT
-
-    print("Revit RPC server listening on {}:{}...".format(h, p))
-
+def _resolve_server_bind_config(host=None, port=None):
+    cfg = {}
     try:
-        httpd = ThreadingHTTPServer((h, p), _RPCHandler)
-        httpd.daemon_threads = True
+        from .client import load_config
+
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+
+    h = host or os.environ.get("REVIT_RPC_HOST") or cfg.get("host") or HOST
+    raw_port = port or os.environ.get("REVIT_RPC_PORT") or cfg.get("port") or PORT
+    return str(h), int(raw_port)
+
+
+def _bind_http_server(host=None, port=None, auto_increment=True, max_port_tries=DEFAULT_PORT_SCAN_COUNT):
+    """Bind `_ExclusiveThreadingHTTPServer`, automatically incrementing the port if already in use."""
+    h, base_port = _resolve_server_bind_config(host=host, port=port)
+    tries = max(1, int(max_port_tries)) if auto_increment else 1
+    last_err = None
+    for offset in range(tries):
+        candidate_port = base_port + offset
+        try:
+            httpd = _ExclusiveThreadingHTTPServer((h, candidate_port), _RPCHandler)
+            httpd.daemon_threads = True
+            return httpd, h, candidate_port
+        except OSError as exc:
+            last_err = exc
+    raise last_err or OSError(f"Failed to bind Revit RPC server on {h}:{base_port}")
+
+
+def _serve(host=None, port=None, auto_increment=True, max_port_tries=DEFAULT_PORT_SCAN_COUNT):
+    global _httpd, _active_port
+    try:
+        httpd, bound_host, bound_port = _bind_http_server(
+            host=host,
+            port=port,
+            auto_increment=auto_increment,
+            max_port_tries=max_port_tries,
+        )
         _httpd = httpd
+        _active_port = bound_port
+        print("Revit RPC server listening on {}:{}...".format(bound_host, bound_port))
         httpd.serve_forever(poll_interval=0.5)
     except BaseException:
         pass
 
 
-def start_background_server(uiapp, host=None, port=None, safeguard_checker=None, token=None):
+def start_background_server(
+    uiapp,
+    host=None,
+    port=None,
+    safeguard_checker=None,
+    token=None,
+    auto_increment=True,
+):
     """
     Start the RPC server on a background thread inside Revit.
 
@@ -577,6 +659,8 @@ def start_background_server(uiapp, host=None, port=None, safeguard_checker=None,
     if token is not None:
         _server_token = token
 
+    _update_host_metadata(uiapp)
+
     from . import safeguard
 
     safeguard.set_checker(safeguard_checker)
@@ -587,6 +671,10 @@ def start_background_server(uiapp, host=None, port=None, safeguard_checker=None,
 
     uiapp.ApplicationClosing += _cleanup_server
 
-    threading.Thread(target=_serve, args=(host, port), daemon=True).start()
+    threading.Thread(
+        target=_serve,
+        args=(host, port, auto_increment),
+        daemon=True,
+    ).start()
     return True
 

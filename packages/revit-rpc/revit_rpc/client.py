@@ -1,9 +1,11 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from revit_wire import RemoteRevitError
@@ -19,8 +21,122 @@ from revit_wire.packaging import (
     resolve_target,
 )
 
-HOST = "127.0.0.1"
-PORT = 9001
+_DEFAULT_HOST = "127.0.0.1"
+_DEFAULT_PORT = 9001
+HOST = _DEFAULT_HOST
+PORT = _DEFAULT_PORT
+DEFAULT_DISCOVERY_COUNT = 5
+
+_autodetected_port_by_host = {}
+
+
+def get_config_path(project_local=False, cwd=None):
+    """Return the path to the persistent `revit-rpc` configuration file."""
+    if project_local:
+        base_dir = os.path.abspath(cwd or os.getcwd())
+        return os.path.join(base_dir, ".revit-rpc", "config.json")
+    if os.environ.get("REVIT_RPC_CONFIG_PATH"):
+        return os.path.abspath(os.environ["REVIT_RPC_CONFIG_PATH"])
+    if sys.platform == "win32":
+        appdata = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(appdata, "revit-rpc", "config.json")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg, "revit-rpc", "config.json")
+
+
+def _read_json_file(path):
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_config(include_project_local=True, cwd=None):
+    """Load persistent configuration from global `config.json` and optional `<cwd>/.revit-rpc/config.json`."""
+    merged = {}
+    global_cfg = _read_json_file(get_config_path(project_local=False, cwd=cwd))
+    merged.update(global_cfg)
+    if include_project_local:
+        local_path = get_config_path(project_local=True, cwd=cwd)
+        if os.path.abspath(local_path) != os.path.abspath(get_config_path(project_local=False, cwd=cwd)):
+            local_cfg = _read_json_file(local_path)
+            merged.update(local_cfg)
+    return merged
+
+
+def save_config(data, project_local=False, merge=True, cwd=None):
+    """Persist configuration values (`host`, `port`, `url`, `token`) to `config.json`."""
+    path = get_config_path(project_local=project_local, cwd=cwd)
+    current = _read_json_file(path) if merge else {}
+    for k, v in (data or {}).items():
+        if v is None or v == "":
+            current.pop(k, None)
+        else:
+            if k == "port":
+                current[k] = int(v)
+            else:
+                current[k] = v
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(current, fh, indent=2)
+    _autodetected_port_by_host.clear()
+    return current, path
+
+
+def reset_config(project_local=False, cwd=None):
+    """Remove the persistent `config.json` file and restore default settings."""
+    path = get_config_path(project_local=project_local, cwd=cwd)
+    if os.path.isfile(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    _autodetected_port_by_host.clear()
+    return path
+
+
+def configure(
+    host=None,
+    port=None,
+    url=None,
+    token=None,
+    project_local=False,
+    interactive=False,
+    cwd=None,
+):
+    """Update persistent `revit-rpc` configuration directly or interactively."""
+    current = load_config(include_project_local=project_local, cwd=cwd)
+    if interactive:
+        default_host = host or current.get("host") or _DEFAULT_HOST
+        default_port = port or current.get("port") or _DEFAULT_PORT
+        default_token = token if token is not None else (current.get("token") or "")
+
+        raw_host = input(f"Revit RPC Host [{default_host}]: ").strip()
+        raw_port = input(f"Revit RPC Port [{default_port}]: ").strip()
+        raw_token = input(
+            f"Bearer Token (optional) [{'***' if default_token else ''}]: "
+        ).strip()
+
+        host = raw_host or default_host
+        port = int(raw_port) if raw_port else int(default_port)
+        token = raw_token if raw_token else default_token
+
+    updates = {}
+    if host is not None:
+        updates["host"] = str(host).strip()
+    if port is not None:
+        updates["port"] = int(port)
+    if url is not None:
+        updates["url"] = str(url).strip()
+    if token is not None:
+        updates["token"] = str(token).strip()
+
+    saved, path = save_config(updates, project_local=project_local, merge=True, cwd=cwd)
+    return saved, path
 
 
 def _write_stream(stream, text):
@@ -33,14 +149,150 @@ def _write_stream(stream, text):
     stream.flush()
 
 
-def _resolve_endpoint(host=None, port=None, url=None, token=None):
-    base_url = (url or os.environ.get("REVIT_RPC_URL") or "").strip().rstrip("/")
+def _resolve_endpoint(host=None, port=None, url=None, token=None, target_instance=None):
+    cfg = load_config()
+
+    resolved_token = (
+        token
+        if token is not None
+        else (os.environ.get("REVIT_RPC_TOKEN") or cfg.get("token"))
+    )
+
+    in_proc_host = HOST if HOST != _DEFAULT_HOST else None
+    in_proc_port = PORT if PORT != _DEFAULT_PORT else None
+
+    explicit_url = url or os.environ.get("REVIT_RPC_URL")
+    if not explicit_url and not host and not port and not in_proc_host and not in_proc_port and not target_instance:
+        explicit_url = cfg.get("url")
+
+    base_url = (explicit_url or "").strip().rstrip("/")
     if not base_url:
-        h = host or os.environ.get("REVIT_RPC_HOST") or HOST
-        p = port or int(os.environ.get("REVIT_RPC_PORT") or PORT)
+        h = (
+            host
+            or in_proc_host
+            or os.environ.get("REVIT_RPC_HOST")
+            or cfg.get("host")
+            or HOST
+        )
+        if target_instance is not None:
+            p = resolve_target_instance(target_instance, host=h, token=resolved_token)
+        else:
+            raw_p = (
+                port
+                or in_proc_port
+                or os.environ.get("REVIT_RPC_PORT")
+                or _autodetected_port_by_host.get(h)
+                or cfg.get("port")
+                or PORT
+            )
+            p = int(raw_p)
         base_url = f"http://{h}:{p}"
-    resolved_token = token if token is not None else os.environ.get("REVIT_RPC_TOKEN")
     return base_url, resolved_token
+
+
+def probe_instance(host, port, token=None, timeout=0.25):
+    """Probe `GET http://<host>:<port>/info` and return the server metadata dict if active."""
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"http://{host}:{int(port)}/info",
+        headers=headers,
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and data.get("status") == "success":
+                info = dict(data)
+                info["host"] = host
+                info["port"] = int(port)
+                return info
+    except Exception:
+        return None
+    return None
+
+
+def discover_instances(
+    host=None,
+    start_port=_DEFAULT_PORT,
+    count=DEFAULT_DISCOVERY_COUNT,
+    token=None,
+    timeout=0.25,
+):
+    """Concurrently probe ports `start_port .. start_port + count - 1` on `host` over HTTP `/info`."""
+    cfg = load_config()
+    in_proc_host = HOST if HOST != _DEFAULT_HOST else None
+    target_host = (
+        host
+        or in_proc_host
+        or os.environ.get("REVIT_RPC_HOST")
+        or cfg.get("host")
+        or _DEFAULT_HOST
+    )
+    resolved_token = (
+        token
+        if token is not None
+        else (os.environ.get("REVIT_RPC_TOKEN") or cfg.get("token"))
+    )
+    ports = [int(start_port) + i for i in range(max(1, int(count)))]
+    with ThreadPoolExecutor(max_workers=len(ports)) as pool:
+        futures = [
+            pool.submit(probe_instance, target_host, p, resolved_token, timeout)
+            for p in ports
+        ]
+        results = [f.result() for f in futures]
+    active = [r for r in results if r is not None]
+    active.sort(key=lambda item: item["port"])
+    return active
+
+
+def resolve_target_instance(
+    target_instance,
+    host=None,
+    start_port=_DEFAULT_PORT,
+    count=10,
+    token=None,
+):
+    """Resolve a `--target <port|version|document_substring>` query to an active port on `host`."""
+    query = str(target_instance).strip()
+    instances = discover_instances(
+        host=host,
+        start_port=start_port,
+        count=count,
+        token=token,
+    )
+    # 1. Exact port match among discovered instances
+    for inst in instances:
+        if str(inst.get("port")) == query:
+            return int(inst["port"])
+
+    # 2. Exact or substring match on Revit version (e.g. "2025")
+    for inst in instances:
+        ver = str(inst.get("version") or "")
+        if ver and (ver == query or query.lower() in ver.lower()):
+            return int(inst["port"])
+
+    # 3. Substring match on active document name (e.g. "Hospital")
+    for inst in instances:
+        doc_title = str(inst.get("document") or "")
+        if doc_title and query.lower() in doc_title.lower():
+            return int(inst["port"])
+
+    # 4. Direct numeric port fallback
+    if query.isdigit():
+        return int(query)
+
+    available = (
+        ", ".join(
+            f":{i['port']} (version={i.get('version') or 'unknown'}, doc={i.get('document') or 'none'})"
+            for i in instances
+        )
+        or "none found"
+    )
+    raise RuntimeError(
+        f"No active Revit RPC instance matching '{query}' found (available: {available})."
+    )
 
 
 def _is_remote_endpoint(host=None, port=None, url=None, remote=None):
@@ -81,9 +333,36 @@ def _handle_response_envelope(response, streamed_stdout=False, streamed_stderr=F
     return response.get("result")
 
 
-def _post(path, payload, host=None, port=None, url=None, token=None, timeout=None, stream=True, raw_response=False):
+def _open_rpc_request(base_url, path, body, headers, http_timeout):
+    request = urllib.request.Request(
+        f"{base_url}{path}",
+        data=body,
+        headers=headers,
+        method="POST",
+    )
+    return urllib.request.urlopen(request, timeout=http_timeout)
+
+
+def _post(
+    path,
+    payload,
+    host=None,
+    port=None,
+    url=None,
+    token=None,
+    timeout=None,
+    stream=True,
+    raw_response=False,
+    target_instance=None,
+):
     __tracebackhide__ = True
-    base_url, resolved_token = _resolve_endpoint(host=host, port=port, url=url, token=token)
+    base_url, resolved_token = _resolve_endpoint(
+        host=host,
+        port=port,
+        url=url,
+        token=token,
+        target_instance=target_instance,
+    )
 
     req_payload = dict(payload)
     if stream and path in ("/call", "/exec"):
@@ -98,15 +377,33 @@ def _post(path, payload, host=None, port=None, url=None, token=None, timeout=Non
     if resolved_token:
         headers["Authorization"] = f"Bearer {resolved_token}"
 
-    request = urllib.request.Request(
-        f"{base_url}{path}",
-        data=body,
-        headers=headers,
-        method="POST",
-    )
-
     http_timeout = float(timeout) + 5.0 if timeout is not None else None
-    with urllib.request.urlopen(request, timeout=http_timeout) as resp:
+    try:
+        resp_ctx = _open_rpc_request(base_url, path, body, headers, http_timeout)
+    except (urllib.error.URLError, OSError) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            raise
+        if port is not None or url is not None or target_instance is not None:
+            raise
+        parsed = urllib.parse.urlparse(base_url)
+        target_host = parsed.hostname or _DEFAULT_HOST
+        base_port = parsed.port or _DEFAULT_PORT
+        _autodetected_port_by_host.pop(target_host, None)
+        scan_start = min(base_port, _DEFAULT_PORT) if base_port - _DEFAULT_PORT < DEFAULT_DISCOVERY_COUNT and base_port >= _DEFAULT_PORT else base_port
+        instances = discover_instances(
+            host=target_host,
+            start_port=scan_start,
+            count=DEFAULT_DISCOVERY_COUNT,
+            token=resolved_token,
+        )
+        if not instances:
+            raise
+        alt_port = int(instances[0]["port"])
+        _autodetected_port_by_host[target_host] = alt_port
+        base_url = f"http://{target_host}:{alt_port}"
+        resp_ctx = _open_rpc_request(base_url, path, body, headers, http_timeout)
+
+    with resp_ctx as resp:
         content_type = (resp.headers.get("Content-Type") or "").lower()
         if "application/x-ndjson" in content_type:
             final_response = None
@@ -399,7 +696,15 @@ def _remap_cli_args_to_remote(cli_args, local_root, remote_root):
     return remapped
 
 
-def exec_code(code, host=None, port=None, url=None, token=None, timeout=None):
+def exec_code(
+    code,
+    host=None,
+    port=None,
+    url=None,
+    token=None,
+    timeout=None,
+    target_instance=None,
+):
     """Run raw Python source inside Revit via `POST /exec`.
 
     Evaluated as an expression when possible; otherwise executed as statements,
@@ -414,6 +719,7 @@ def exec_code(code, host=None, port=None, url=None, token=None, timeout=None):
         url=url,
         token=token,
         timeout=timeout,
+        target_instance=target_instance,
     )
 
 
@@ -431,6 +737,7 @@ def run(
     extra_files=None,
     remote=None,
     github_token=None,
+    target_instance=None,
 ):
     """
     Resolve and execute a `.py` script, package directory (`__main__.py`), GitHub repository URL,
@@ -438,6 +745,27 @@ def run(
     """
     __tracebackhide__ = True
     from .deps import ensure_dependencies, get_server_runtime_info
+
+    if target_instance is not None and port is None and url is None:
+        in_proc_host = HOST if HOST != _DEFAULT_HOST else None
+        cfg = load_config()
+        target_host = (
+            host
+            or in_proc_host
+            or os.environ.get("REVIT_RPC_HOST")
+            or cfg.get("host")
+            or HOST
+        )
+        resolved_token = (
+            token
+            if token is not None
+            else (os.environ.get("REVIT_RPC_TOKEN") or cfg.get("token"))
+        )
+        port = resolve_target_instance(
+            target_instance,
+            host=target_host,
+            token=resolved_token,
+        )
 
     resolved = resolve_target(
         target,

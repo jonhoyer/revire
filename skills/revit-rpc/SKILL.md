@@ -47,7 +47,21 @@ python -m revit_rpc -c "import Autodesk.Revit.DB as DB; result = doc.Title"
 # Run pytest inside Revit
 python -m revit_rpc -m pytest tests/
 
-# Stage extra files into `files["config.json"]` or connect to a remote/SSH Revit host
-python -m revit_rpc --host 127.0.0.1 --port 9001 --file config.json path/to/package_dir
-```
+# Discover active Revit instances on the configured host (port, Revit version, open document)
+python -m revit_rpc status
 
+# Target a specific Revit instance when multiple Revit sessions are open
+python -m revit_rpc --target 9002 path/to/script.py
+python -m revit_rpc --target 2025 path/to/script.py
+python -m revit_rpc --target Hospital path/to/script.py
+
+# Persist host/port/token across terminal sessions
+python -m revit_rpc --configure
+python -m revit_rpc config set host 100.64.1.25
+python -m revit_rpc config set port 9001
+python -m revit_rpc config show
+python -m revit_rpc config reset
+
+# Stage extra files into `files["config.json"]`
+python -m revit_rpc --file config.json path/to/package_dir
+```

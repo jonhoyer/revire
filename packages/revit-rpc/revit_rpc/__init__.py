@@ -19,7 +19,21 @@ from .utils import setup_excepthook
 setup_excepthook()
 
 from revit_wire import RemoteRevitError
-from .client import exec_code, run, run_file, run_module, HOST, PORT
+from .client import (
+    HOST,
+    PORT,
+    configure,
+    discover_instances,
+    exec_code,
+    get_config_path,
+    load_config,
+    reset_config,
+    resolve_target_instance,
+    run,
+    run_file,
+    run_module,
+    save_config,
+)
 from .server import start_background_server
 
 __all__ = [
@@ -27,10 +41,17 @@ __all__ = [
     "PORT",
     "REVIT_API_AVAILABLE",
     "RemoteRevitError",
+    "configure",
+    "discover_instances",
     "exec_code",
+    "get_config_path",
+    "load_config",
+    "reset_config",
+    "resolve_target_instance",
     "run",
     "run_file",
     "run_module",
+    "save_config",
     "start_background_server",
 ]
 
