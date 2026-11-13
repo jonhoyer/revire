@@ -1,0 +1,50 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+*.whl
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test / coverage / cache
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# revire / revit-rpc / revit-da-runner local caches & state
+.revit-rpc/
+.revit-wire/
+packages/revit-da-runner/revit_da_runner/data/OmniScript.bundle.zip
+
+# .NET build artifacts
+**/bin/
+**/obj/
+*.user
+*.suo
+
+# Secrets & local configs (never commit!)
+.env
+.env.*
+*.local.json
+local.settings.json
+.token_cache.json
+.entra_token_cache.json
+credentials.json
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+

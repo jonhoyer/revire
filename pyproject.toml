@@ -1,0 +1,32 @@
+[project]
+name = "revire-workspace"
+version = "0.1.0"
+description = "Revire monorepo — Write Python once, run in live Revit (revit-rpc) or APS Design Automation (revit-da-runner) over a shared runtime wire (revit-wire)."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+
+[tool.uv.workspace]
+members = [
+    "packages/revit-wire",
+    "packages/revit-rpc",
+    "packages/revit-da-runner",
+]
+
+[tool.uv.sources]
+revit-wire = { workspace = true }
+revit-rpc = { workspace = true }
+revit-da-runner = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = [
+    "packages/revit-wire/tests",
+    "packages/revit-rpc/tests",
+    "packages/revit-da-runner/tests",
+    "conformance",
+]
+markers = [
+    "revit: live integration test requiring a running Revit instance with the RPC server listening (select with '-m revit')",
+]
+addopts = "-m 'not revit'"
+

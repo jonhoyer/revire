@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  test-python:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install workspace packages
+        run: |
+          python -m pip install --upgrade pip pytest
+          python -m pip install -e packages/revit-wire -e packages/revit-rpc -e packages/revit-da-runner
+
+      - name: Run unit & conformance test suites
+        run: python -m pytest
+
+  build-omniscript-bundle:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build OmniScript.bundle.zip
+        shell: pwsh
+        run: ./packages/revit-da-runner/dotnet/OmniScript/build-bundle.ps1
+

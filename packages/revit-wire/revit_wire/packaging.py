@@ -1,0 +1,1154 @@
+"""
+Shared packaging, target resolution, GitHub repository caching, content-addressed
+manifest hashing, repository bootstrapper generation, and ABI wheelhouse builder
+for `revit-rpc` and `revit-da-runner`.
+"""
+import base64
+import hashlib
+import importlib.metadata
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import site
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
+
+
+_SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    ".vs",
+    "bin",
+    "obj",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".revit-rpc",
+    ".revit-wire",
+    "build",
+    "dist",
+}
+
+_SKIP_EXTENSIONS = (".pyc", ".pyo", ".pyd", ".rvt", ".rfa", ".rte")
+
+_INTERNAL_PACKAGES = {"revit-rpc", "revit-wire", "revit-da-runner"}
+
+
+def get_cache_root(override=None):
+    """Return the persistent local cache root directory for `revit-wire`."""
+    if override:
+        root = os.path.abspath(override)
+    elif os.environ.get("REVIT_WIRE_CACHE_DIR"):
+        root = os.path.abspath(os.environ["REVIT_WIRE_CACHE_DIR"])
+    elif sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        root = os.path.join(base, "revit-wire", "cache")
+    elif sys.platform == "darwin":
+        root = os.path.expanduser("~/Library/Caches/revit-wire")
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        root = os.path.join(base, "revit-wire")
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+class ResolvedTarget:
+    """Resolved execution target for a Python script, package directory, GitHub repo, or `-m` CLI module."""
+
+    def __init__(
+        self,
+        entry_file=None,
+        project_root=None,
+        sys_paths=None,
+        module_name=None,
+        dependencies=None,
+        is_github=False,
+    ):
+        self.entry_file = os.path.abspath(entry_file) if entry_file else None
+        self.project_root = os.path.abspath(project_root) if project_root else None
+        self.sys_paths = [os.path.abspath(p) for p in (sys_paths or [])]
+        self.module_name = module_name
+        self.dependencies = list(dependencies or [])
+        self.is_github = bool(is_github)
+
+
+def is_valid_module_name(name):
+    """Return True if `name` is a valid dotted Python module identifier (e.g. `pytest` or `pkg.sub`)."""
+    if not name or not isinstance(name, str):
+        return False
+    parts = name.split(".")
+    return all(part.isidentifier() for part in parts)
+
+
+def _strip_toml_comments(text):
+    """Strip # comments outside quoted strings."""
+    out = []
+    in_quote = None
+    escape = False
+    for ch in text:
+        if escape:
+            out.append(ch)
+            escape = False
+            continue
+        if ch == "\\" and in_quote == '"':
+            out.append(ch)
+            escape = True
+            continue
+        if in_quote:
+            out.append(ch)
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+                out.append(ch)
+            elif ch == "#":
+                break
+            else:
+                out.append(ch)
+    return "".join(out)
+
+
+def _fallback_parse_pyproject(text):
+    """Minimal fallback parser for `[project]` name and dependencies on Python < 3.11 without tomli."""
+    lines = [_strip_toml_comments(line).strip() for line in text.splitlines()]
+    in_project = False
+    project = {}
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line:
+            i += 1
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_project = line == "[project]"
+            i += 1
+            continue
+        if in_project and "=" in line:
+            key, val = [p.strip() for p in line.split("=", 1)]
+            if key == "name":
+                m = re.match(r'^["\']([^"\']+)["\']', val)
+                if m:
+                    project["name"] = m.group(1)
+            elif key == "dependencies":
+                buf = val
+                while "]" not in buf and i + 1 < len(lines):
+                    i += 1
+                    buf += " " + lines[i]
+                items = re.findall(r'"([^"]+)"|\'([^\']+)\'', buf)
+                project["dependencies"] = [a or b for a, b in items if (a or b)]
+        i += 1
+    return {"project": project}
+
+
+def parse_pyproject_text(text):
+    """Parse `pyproject.toml` content string and return `(project_name, dependencies_list)`."""
+    if not text:
+        return None, []
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except Exception:
+            data = _fallback_parse_pyproject(text)
+    else:
+        data = _fallback_parse_pyproject(text)
+
+    project = data.get("project") or {}
+    name = project.get("name")
+    raw_deps = project.get("dependencies") or []
+
+    filtered_deps = []
+    for dep in raw_deps:
+        pkg_name = re.split(r"[<>=!~;\[\s@]", dep, maxsplit=1)[0].strip().lower().replace("_", "-")
+        if pkg_name and pkg_name not in _INTERNAL_PACKAGES:
+            filtered_deps.append(dep.strip())
+
+    return name, filtered_deps
+
+
+def parse_pyproject(pyproject_path):
+    """Parse `pyproject.toml` file and return `(project_name, dependencies_list)`."""
+    if not pyproject_path or not os.path.isfile(pyproject_path):
+        return None, []
+    with open(pyproject_path, "rb") as fh:
+        raw = fh.read().decode("utf-8", errors="replace")
+    return parse_pyproject_text(raw)
+
+
+def parse_requirements_txt(content_str):
+    """Parse dependencies from a `requirements.txt` string, skipping comments, blank lines, and pip options."""
+    if not content_str:
+        return []
+    deps = []
+    for line in content_str.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if " #" in line:
+            line = line.split(" #", 1)[0].strip()
+        if line.startswith("-"):
+            continue
+        pkg_name = re.split(r"[<>=!~;\[\s@]", line, maxsplit=1)[0].strip().lower().replace("_", "-")
+        if pkg_name and pkg_name not in _INTERNAL_PACKAGES:
+            deps.append(line)
+    return deps
+
+
+def normalize_dependency_list(dependencies):
+    """Normalize a list or comma/newline-separated string of pip requirement specs into a deduplicated list."""
+    if not dependencies:
+        return []
+    if isinstance(dependencies, str):
+        items = re.split(r"[,\n]+", dependencies)
+    else:
+        items = list(dependencies)
+
+    normalized = []
+    seen = set()
+    for item in items:
+        if not item:
+            continue
+        cleaned = str(item).strip()
+        if not cleaned or cleaned.startswith("#") or cleaned.startswith("-"):
+            continue
+        pkg_name = re.split(r"[<>=!~;\[\s@]", cleaned, maxsplit=1)[0].strip().lower().replace("_", "-")
+        if pkg_name in _INTERNAL_PACKAGES:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            normalized.append(cleaned)
+    return normalized
+
+
+def discover_project_dependencies(directory):
+    """Discover dependencies from `pyproject.toml` and/or `requirements.txt` in `directory`."""
+    if not directory or not os.path.isdir(directory):
+        return []
+    deps = []
+    pyproject_path = os.path.join(directory, "pyproject.toml")
+    if os.path.isfile(pyproject_path):
+        _, pyproj_deps = parse_pyproject(pyproject_path)
+        deps.extend(pyproj_deps)
+
+    req_path = os.path.join(directory, "requirements.txt")
+    if os.path.isfile(req_path):
+        with open(req_path, "r", encoding="utf-8", errors="replace") as fh:
+            deps.extend(parse_requirements_txt(fh.read()))
+
+    return normalize_dependency_list(deps)
+
+
+def find_project_root(start_path):
+    """Walk upward from `start_path` to find the nearest directory containing `pyproject.toml`, `requirements.txt`, or `pytest.ini`."""
+    current = os.path.abspath(start_path)
+    if os.path.isfile(current):
+        current = os.path.dirname(current)
+
+    first_marker_dir = None
+    while True:
+        if os.path.isfile(os.path.join(current, "pyproject.toml")):
+            return current
+        if first_marker_dir is None and (
+            os.path.isfile(os.path.join(current, "requirements.txt"))
+            or os.path.isfile(os.path.join(current, "pytest.ini"))
+        ):
+            first_marker_dir = current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return first_marker_dir
+        current = parent
+
+
+def find_package_root_parent(entry_file):
+    """Walk upward from `entry_file`'s directory while `__init__.py` exists to find the import root."""
+    pkg_dir = os.path.dirname(os.path.abspath(entry_file))
+    while os.path.isfile(os.path.join(pkg_dir, "__init__.py")):
+        parent = os.path.dirname(pkg_dir)
+        if parent == pkg_dir:
+            break
+        pkg_dir = parent
+    return pkg_dir
+
+
+def discover_package_entry(directory, preferred_pkg_name=None):
+    """Locate the entry `.py` file (`__main__.py` or `main.py`) inside a package or project directory."""
+    direct_main = os.path.join(directory, "__main__.py")
+    if os.path.isfile(direct_main):
+        return direct_main
+
+    search_bases = [directory]
+    src_dir = os.path.join(directory, "src")
+    if os.path.isdir(src_dir):
+        search_bases.append(src_dir)
+
+    candidates = []
+    for base in search_bases:
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.startswith(".") or entry in ("tests", "test", "docs", "build", "dist") or entry in _SKIP_DIRS:
+                continue
+            sub = os.path.join(base, entry)
+            if not os.path.isdir(sub):
+                continue
+            sub_main = os.path.join(sub, "__main__.py")
+            if os.path.isfile(sub_main):
+                candidates.append((entry, sub_main))
+
+    if candidates:
+        if preferred_pkg_name:
+            norm_pref = preferred_pkg_name.lower().replace("-", "_")
+            for folder_name, path in candidates:
+                if folder_name.lower().replace("-", "_") == norm_pref:
+                    return path
+        return candidates[0][1]
+
+    fallback_main = os.path.join(directory, "main.py")
+    if os.path.isfile(fallback_main):
+        return fallback_main
+
+    raise FileNotFoundError(
+        f"Could not find an entry point (__main__.py or main.py) in '{directory}'."
+    )
+
+
+# ---------------------------------------------------------------------------
+# GitHub Repository Resolution & Content-Addressed Caching
+# ---------------------------------------------------------------------------
+
+
+def is_github_url(target):
+    """Return True if `target` is an HTTP(S) URL pointing to github.com or raw.githubusercontent.com."""
+    if not target or not isinstance(target, str) or "\n" in target or "\r" in target:
+        return False
+    target_str = target.strip()
+    if not target_str.startswith(("https://", "http://")):
+        return False
+    parsed = urllib.parse.urlparse(target_str)
+    host = (parsed.netloc or "").lower()
+    return host in ("github.com", "www.github.com", "raw.githubusercontent.com")
+
+
+def parse_github_url(url):
+    """
+    Parse a GitHub URL into `(owner, repo, ref, subpath, is_blob)`:
+      - https://github.com/owner/repo
+      - https://github.com/owner/repo/tree/<ref>[/<subpath>]
+      - https://github.com/owner/repo/blob/<ref>/<subpath.py>
+      - https://raw.githubusercontent.com/owner/repo/<ref>/<subpath.py>
+    """
+    parsed = urllib.parse.urlparse(url.strip())
+    host = (parsed.netloc or "").lower()
+    parts = [urllib.parse.unquote(p) for p in parsed.path.strip("/").split("/") if p]
+
+    if host == "raw.githubusercontent.com":
+        if len(parts) < 4:
+            raise ValueError(f"Invalid raw.githubusercontent.com URL: {url}")
+        owner, repo, ref = parts[0], parts[1], parts[2]
+        subpath = "/".join(parts[3:])
+        return owner, repo, ref, subpath, True
+
+    if len(parts) < 2:
+        raise ValueError(f"Invalid GitHub repository URL: {url}")
+
+    owner = parts[0]
+    repo = parts[1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+
+    ref = None
+    subpath = ""
+    is_blob = False
+
+    if len(parts) >= 4 and parts[2] in ("tree", "blob"):
+        is_blob = parts[2] == "blob"
+        ref = parts[3]
+        subpath = "/".join(parts[4:])
+    elif len(parts) > 2:
+        subpath = "/".join(parts[2:])
+
+    return owner, repo, ref, subpath, is_blob
+
+
+def _get_github_headers(github_token=None, accept="application/vnd.github+json"):
+    token = (
+        github_token
+        or os.environ.get("GITHUB_TOKEN")
+        or os.environ.get("GH_TOKEN")
+        or ""
+    ).strip()
+    headers = {
+        "Accept": accept,
+        "User-Agent": "revire-revit-wire",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def resolve_github_commit_sha(owner, repo, ref=None, github_token=None):
+    """Query GitHub API for the current commit SHA of `owner/repo` at `ref` (or default branch)."""
+    target_ref = ref or "HEAD"
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/commits/{urllib.parse.quote(target_ref, safe='')}"
+    req = urllib.request.Request(
+        api_url,
+        headers=_get_github_headers(github_token, accept="application/vnd.github.sha"),
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            sha = resp.read().decode("utf-8", errors="replace").strip()
+            if re.match(r"^[0-9a-fA-F]{7,40}$", sha):
+                return sha.lower()
+    except Exception:
+        pass
+    return None
+
+
+def fetch_github_repo_zip(owner, repo, ref=None, github_token=None):
+    """Download a GitHub repository zipball via the GitHub API."""
+    ref_part = f"/{urllib.parse.quote(ref, safe='')}" if ref else ""
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/zipball{ref_part}"
+    req = urllib.request.Request(
+        api_url,
+        headers=_get_github_headers(github_token),
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise FileNotFoundError(
+                f"GitHub repository '{owner}/{repo}' (ref='{ref or 'default'}') was not found (404). "
+                "Ensure the repository exists and is public, or set GITHUB_TOKEN for private repositories."
+            ) from e
+        if e.code in (401, 403):
+            err_msg = e.read().decode("utf-8", errors="replace")
+            raise PermissionError(
+                f"GitHub authentication error ({e.code}) accessing '{owner}/{repo}': {err_msg}. "
+                "Ensure GITHUB_TOKEN has access to this repository."
+            ) from e
+        raise RuntimeError(f"Failed to download repository '{owner}/{repo}' from GitHub ({e.code})") from e
+
+
+def fetch_and_cache_github_repo(url, github_token=None, force=False, cache_root=None):
+    """
+    Download and extract a GitHub repository into `<cache_root>/github/<owner>-<repo>-<sha>/`,
+    reusing the cached extraction whenever the commit SHA matches.
+    Returns `(repo_dir, target_path, owner, repo, commit_sha)`.
+    """
+    owner, repo, ref, subpath, _ = parse_github_url(url)
+    commit_sha = None if force else resolve_github_commit_sha(owner, repo, ref=ref, github_token=github_token)
+
+    base_cache = os.path.join(get_cache_root(cache_root), "github")
+    os.makedirs(base_cache, exist_ok=True)
+
+    cache_tag = commit_sha or re.sub(r"[^a-zA-Z0-9._-]", "_", ref or "default")
+    repo_cache_dir = os.path.join(base_cache, f"{owner}-{repo}-{cache_tag}")
+    marker_file = os.path.join(repo_cache_dir, ".revire_complete")
+
+    if force or not commit_sha or not os.path.isfile(marker_file):
+        zip_bytes = fetch_github_repo_zip(owner, repo, ref=commit_sha or ref, github_token=github_token)
+        if not commit_sha:
+            commit_sha = hashlib.sha256(zip_bytes).hexdigest()[:16]
+            repo_cache_dir = os.path.join(base_cache, f"{owner}-{repo}-{commit_sha}")
+            marker_file = os.path.join(repo_cache_dir, ".revire_complete")
+
+        if force and os.path.isdir(repo_cache_dir):
+            shutil.rmtree(repo_cache_dir, ignore_errors=True)
+
+        if not os.path.isfile(marker_file):
+            os.makedirs(repo_cache_dir, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                namelist = zf.namelist()
+                top_prefix = namelist[0].split("/")[0] + "/" if (namelist and "/" in namelist[0]) else ""
+                for member in zf.infolist():
+                    rel_name = member.filename
+                    if top_prefix and rel_name.startswith(top_prefix):
+                        rel_name = rel_name[len(top_prefix) :]
+                    if not rel_name:
+                        continue
+                    dest_path = os.path.join(repo_cache_dir, rel_name.replace("/", os.sep))
+                    if member.is_dir() or rel_name.endswith("/"):
+                        os.makedirs(dest_path, exist_ok=True)
+                    else:
+                        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                        with zf.open(member) as src, open(dest_path, "wb") as dst:
+                            dst.write(src.read())
+            with open(marker_file, "w", encoding="utf-8") as mf:
+                mf.write(commit_sha or "ok")
+
+    target_path = (
+        os.path.join(repo_cache_dir, subpath.replace("/", os.sep))
+        if subpath
+        else repo_cache_dir
+    )
+    if not os.path.exists(target_path):
+        raise FileNotFoundError(
+            f"Path '{subpath}' not found inside GitHub repository '{owner}/{repo}'."
+        )
+    return repo_cache_dir, target_path, owner, repo, commit_sha
+
+
+# ---------------------------------------------------------------------------
+# Unified Target Resolution
+# ---------------------------------------------------------------------------
+
+
+def _find_project_root_from_cli_args(cli_args):
+    """Inspect `cli_args` for any existing file/folder path on disk to locate the target project root."""
+    for arg in cli_args or []:
+        if not arg or arg.startswith("-"):
+            continue
+        candidate = arg.split("::", 1)[0]
+        try:
+            if os.path.exists(candidate):
+                root = find_project_root(candidate)
+                if root:
+                    return root
+                return (
+                    os.path.dirname(os.path.abspath(candidate))
+                    if os.path.isfile(candidate)
+                    else os.path.abspath(candidate)
+                )
+        except OSError:
+            continue
+    return find_project_root(os.getcwd()) or os.getcwd()
+
+
+def resolve_target(target, cli_args=None, is_module=False, github_token=None, force_cache=False, cache_root=None):
+    """
+    Resolve an execution target into a `ResolvedTarget`:
+      - When `is_module=True`: resolves an installed dotted module name (e.g. `pytest`)
+      - When `target` is a GitHub URL: downloads/caches the repo and resolves its entry point
+      - When `target` is a local `.py` file or directory: resolves its entry point and sys.path
+    Raises `FileNotFoundError` if a path target does not exist on disk.
+    """
+    if not target or not isinstance(target, str):
+        raise ValueError("Execution target must be a non-empty string.")
+
+    if is_module:
+        if not is_valid_module_name(target):
+            raise ValueError(f"Invalid Python module name for -m: '{target}'")
+        project_root = _find_project_root_from_cli_args(cli_args)
+        sys_paths = []
+        if project_root:
+            src_dir = os.path.join(project_root, "src")
+            if os.path.isdir(src_dir):
+                sys_paths.append(src_dir)
+            sys_paths.append(project_root)
+        cwd = os.getcwd()
+        if cwd not in sys_paths:
+            sys_paths.append(cwd)
+        deps = discover_project_dependencies(project_root) if project_root else []
+        return ResolvedTarget(
+            entry_file=None,
+            project_root=project_root,
+            sys_paths=sys_paths,
+            module_name=target,
+            dependencies=deps,
+            is_github=False,
+        )
+
+    is_gh = False
+    repo_root_override = None
+    if is_github_url(target):
+        is_gh = True
+        repo_root_override, abs_path, _, _, _ = fetch_and_cache_github_repo(
+            target,
+            github_token=github_token,
+            force=force_cache,
+            cache_root=cache_root,
+        )
+    else:
+        abs_path = os.path.abspath(target)
+
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(f"Target path not found: '{target}'")
+
+    project_root = find_project_root(abs_path) or repo_root_override
+    preferred_name = None
+    if project_root:
+        preferred_name, _ = parse_pyproject(os.path.join(project_root, "pyproject.toml"))
+
+    if os.path.isfile(abs_path):
+        entry_file = abs_path
+    elif os.path.isdir(abs_path):
+        entry_file = discover_package_entry(abs_path, preferred_pkg_name=preferred_name)
+    else:
+        raise FileNotFoundError(f"Unsupported target path: '{target}'")
+
+    if project_root is None:
+        project_root = find_project_root(entry_file) or (
+            abs_path if os.path.isdir(abs_path) else os.path.dirname(abs_path)
+        )
+
+    pkg_root_parent = find_package_root_parent(entry_file)
+    sys_paths = []
+    if project_root:
+        src_dir = os.path.join(project_root, "src")
+        if os.path.isdir(src_dir):
+            sys_paths.append(src_dir)
+    for p in (pkg_root_parent, project_root):
+        if p and p not in sys_paths:
+            sys_paths.append(p)
+
+    deps = discover_project_dependencies(project_root)
+    if os.path.isdir(abs_path) and abs_path != project_root:
+        for d in discover_project_dependencies(abs_path):
+            if d not in deps:
+                deps.append(d)
+
+    return ResolvedTarget(
+        entry_file=entry_file,
+        project_root=project_root,
+        sys_paths=sys_paths,
+        module_name=None,
+        dependencies=deps,
+        is_github=is_gh,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Content-Addressed File Manifest & Zip Packaging
+# ---------------------------------------------------------------------------
+
+
+def iter_project_files(directory):
+    """Yield `(rel_posix_path, abs_path)` for all packageable files inside `directory`."""
+    base = os.path.abspath(directory)
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted(
+            d for d in dirs if d not in _SKIP_DIRS and not d.endswith(".egg-info")
+        )
+        for fname in sorted(files):
+            if fname == ".revire_complete" or fname.endswith(_SKIP_EXTENSIONS):
+                continue
+            full_path = os.path.join(root, fname)
+            rel_path = os.path.relpath(full_path, base).replace("\\", "/")
+            yield rel_path, full_path
+
+
+def compute_file_sha256(file_path):
+    """Compute the SHA-256 hex digest of a file on disk."""
+    h = hashlib.sha256()
+    with open(file_path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_project_manifest(directory):
+    """
+    Compute a content-addressed file manifest `{rel_posix_path: sha256_hex}`
+    for all source files in `directory`.
+    """
+    manifest = {}
+    for rel_path, full_path in iter_project_files(directory):
+        manifest[rel_path] = compute_file_sha256(full_path)
+    return manifest
+
+
+def compute_manifest_hash(manifest):
+    """Compute a single deterministic SHA-256 digest representing an entire `{rel_path: sha256}` manifest."""
+    payload = json.dumps(sorted(manifest.items()), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def zip_project_directory(directory, arc_prefix=""):
+    """Create an in-memory `.zip` archive of `directory` (with optional `arc_prefix/`)."""
+    prefix = arc_prefix.strip("/") + "/" if arc_prefix and arc_prefix.strip("/") else ""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel_path, full_path in iter_project_files(directory):
+            zf.write(full_path, arcname=f"{prefix}{rel_path}")
+    return buf.getvalue()
+
+
+def build_repo_bootstrapper(zip_bytes, entry_point_rel, cli_args=None):
+    """
+    Generate a standalone Python bootstrapper containing the base64-encoded project zip archive.
+    Inside Design Automation (or headless execution), the bootstrapper:
+      1. Unpacks the archive into `./_repo`
+      2. Sets up `sys.path` (`_repo/`, `_repo/src/`, and package parent root)
+      3. Extracts and registers `./dependencies.zip` if present
+      4. Populates `sys.argv = [entry_path, *cli_args]`
+      5. Resolves `__package__` so both `from my_pkg import ...` and `from . import ...` work identically to `revit-rpc`
+      6. Executes the entry point in `main_globals` so `doc`, `app`, `files`, and `result` are preserved.
+    """
+    b64_str = base64.b64encode(zip_bytes).decode("ascii")
+    argv_tail = list(cli_args or [])
+    bootstrapper = f'''# revit-wire Universal Repository Bootstrapper
+# Target Entry Point: {entry_point_rel}
+import base64
+import importlib
+import io
+import os
+import sys
+import zipfile
+
+_REPO_ZIP_B64 = b"{b64_str}"
+_CLI_ARGS = {argv_tail!r}
+
+def _bootstrap_and_run():
+    working_dir = os.getcwd()
+    repo_dir = os.path.join(working_dir, "_repo")
+    os.makedirs(repo_dir, exist_ok=True)
+
+    # 1. Unpack repository archive into _repo/
+    zip_bytes = base64.b64decode(_REPO_ZIP_B64)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+        for member in z.infolist():
+            rel_name = member.filename
+            if not rel_name:
+                continue
+            target_path = os.path.join(repo_dir, rel_name.replace("/", os.sep))
+            if member.is_dir() or rel_name.endswith("/"):
+                os.makedirs(target_path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                with z.open(member) as src, open(target_path, "wb") as dst:
+                    dst.write(src.read())
+
+    # 2. Unpack and register external dependencies if dependencies.zip is present
+    deps_dir = os.path.join(working_dir, "_deps")
+    deps_zip = os.path.join(working_dir, "dependencies.zip")
+    if os.path.isfile(deps_zip) and not os.path.isdir(deps_dir):
+        try:
+            os.makedirs(deps_dir, exist_ok=True)
+            with zipfile.ZipFile(deps_zip, "r") as dz:
+                dz.extractall(deps_dir)
+        except Exception as _e:
+            print(f"Warning: Failed to extract dependencies.zip: {{_e}}", file=sys.stderr)
+
+    if os.path.isdir(deps_dir):
+        if deps_dir not in sys.path:
+            sys.path.insert(0, deps_dir)
+        try:
+            import site
+            site.addsitedir(deps_dir)
+        except Exception:
+            pass
+        if hasattr(os, "add_dll_directory"):
+            for root, dirs, _ in os.walk(deps_dir):
+                for d in dirs:
+                    if d.endswith(".libs"):
+                        try:
+                            os.add_dll_directory(os.path.join(root, d))
+                        except Exception:
+                            pass
+
+    # 3. Locate entry point and configure sys.path / package context
+    entry_rel = {entry_point_rel!r}
+    entry_path = os.path.join(repo_dir, entry_rel.replace("/", os.sep))
+    if not os.path.isfile(entry_path):
+        raise FileNotFoundError(f"Entry point not found at: {{entry_path}}")
+
+    pkg_parts = []
+    cur_dir = os.path.dirname(os.path.abspath(entry_path))
+    while os.path.isfile(os.path.join(cur_dir, "__init__.py")):
+        pkg_parts.append(os.path.basename(cur_dir))
+        parent = os.path.dirname(cur_dir)
+        if parent == cur_dir:
+            break
+        cur_dir = parent
+    pkg_parts.reverse()
+    pkg_name = ".".join(pkg_parts) if pkg_parts else None
+    import_root = cur_dir if pkg_name else os.path.dirname(entry_path)
+
+    src_dir = os.path.join(repo_dir, "src")
+    for p in (import_root, src_dir, repo_dir):
+        if os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+
+    if pkg_name:
+        importlib.import_module(pkg_name)
+    else:
+        entry_dir = os.path.dirname(entry_path)
+        if entry_dir and entry_dir not in sys.path:
+            sys.path.insert(0, entry_dir)
+
+    # 4. Populate sys.argv and execute entry point in main_globals
+    old_argv = sys.argv[:]
+    sys.argv = [entry_path] + list(_CLI_ARGS)
+    try:
+        with open(entry_path, "r", encoding="utf-8") as f:
+            source_code = f.read()
+
+        main_globals = globals()
+        main_globals["__file__"] = entry_path
+        main_globals["__name__"] = "__main__"
+        main_globals["__package__"] = pkg_name
+
+        compiled_code = compile(source_code, entry_path, "exec")
+        exec(compiled_code, main_globals)
+    finally:
+        sys.argv = old_argv
+
+_bootstrap_and_run()
+'''
+    return bootstrapper.encode("utf-8")
+
+
+def resolve_da_script(script_input, cli_args=None, github_token=None, force_cache=False, cache_root=None):
+    """
+    Resolve a script input for Design Automation into `(script_bytes, discovered_dependencies)`:
+      1. GitHub URL (`https://github.com/owner/repo...`)
+      2. Local package / project directory
+      3. Local `.py` script file
+      4. Raw inline Python code string
+    """
+    if not script_input or not isinstance(script_input, str):
+        raise ValueError("script_input must be a non-empty string.")
+
+    s = script_input.strip()
+    is_single_line = "\n" not in s and "\r" not in s
+
+    if is_single_line and (is_github_url(s) or os.path.exists(s)):
+        resolved = resolve_target(
+            s,
+            cli_args=cli_args,
+            is_module=False,
+            github_token=github_token,
+            force_cache=force_cache,
+            cache_root=cache_root,
+        )
+        # If it is a standalone single .py file with no package __init__.py and not a directory target:
+        pkg_init = os.path.join(os.path.dirname(resolved.entry_file), "__init__.py")
+        if (
+            not is_github_url(s)
+            and os.path.isfile(s)
+            and not os.path.isfile(pkg_init)
+        ):
+            with open(resolved.entry_file, "r", encoding="utf-8") as fh:
+                source = fh.read()
+            if cli_args:
+                header = f"import sys as _sys; _sys.argv = [{os.path.basename(resolved.entry_file)!r}] + {list(cli_args)!r}\n"
+                source = header + source
+            return source.encode("utf-8"), resolved.dependencies
+
+        # Otherwise package the directory preserving package folder names when `__init__.py` exists
+        pack_root = resolved.project_root or os.path.dirname(resolved.entry_file)
+        pkg_parent = find_package_root_parent(resolved.entry_file)
+        if os.path.isfile(os.path.join(pack_root, "__init__.py")) and pkg_parent != pack_root:
+            # Target was pointed directly at a package subfolder (e.g. `my_pkg/` containing `__init__.py`)
+            pkg_folder_name = os.path.basename(pack_root)
+            zip_bytes = zip_project_directory(pack_root, arc_prefix=pkg_folder_name)
+            rel_inside_pkg = os.path.relpath(resolved.entry_file, pack_root).replace("\\", "/")
+            entry_rel = f"{pkg_folder_name}/{rel_inside_pkg}"
+        else:
+            zip_bytes = zip_project_directory(pack_root)
+            entry_rel = os.path.relpath(resolved.entry_file, pack_root).replace("\\", "/")
+
+        return (
+            build_repo_bootstrapper(zip_bytes, entry_rel, cli_args=cli_args),
+            resolved.dependencies,
+        )
+
+    if is_single_line and (s.endswith(".py") or os.sep in s or "/" in s):
+        raise FileNotFoundError(f"Script file or directory not found: {s}")
+
+    # Inline Python code string
+    code_str = script_input
+    if cli_args:
+        code_str = f"import sys as _sys; _sys.argv = ['<inline>'] + {list(cli_args)!r}\n" + code_str
+    return code_str.encode("utf-8"), []
+
+
+# ---------------------------------------------------------------------------
+# ABI-Targeted Wheelhouse Builder & Persistent Caching
+# ---------------------------------------------------------------------------
+
+
+def get_local_runtime_info():
+    """Return `(py_ver, platform_tag)` for the current Python interpreter (e.g. `('3.11', 'win_amd64')`)."""
+    py_ver = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    plat = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+    return py_ver, plat
+
+
+def compute_deps_hash(dependencies, server_py_ver="3.11", server_platform="win_amd64"):
+    """Compute a deterministic SHA-256 hash over dependencies and target runtime ABI."""
+    norm = sorted(normalize_dependency_list(dependencies))
+    payload = {
+        "dependencies": norm,
+        "python_version": server_py_ver,
+        "platform": server_platform,
+    }
+    raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _pip_module_available():
+    """Return True if `sys.executable -m pip` is available in the current interpreter."""
+    try:
+        return importlib.util.find_spec("pip") is not None
+    except Exception:
+        return False
+
+
+def _platform_to_uv_platform(platform_tag):
+    """Map pip `--platform` tag (e.g. `win_amd64`) to `uv pip install --python-platform` value."""
+    tag = (platform_tag or "").lower()
+    if "win" in tag and ("amd64" in tag or "x86_64" in tag):
+        return "x86_64-pc-windows-msvc"
+    if "win" in tag and "arm64" in tag:
+        return "aarch64-pc-windows-msvc"
+    if "linux" in tag and "aarch64" in tag:
+        return "aarch64-unknown-linux-gnu"
+    if "linux" in tag:
+        return "x86_64-unknown-linux-gnu"
+    if "macosx" in tag and "arm64" in tag:
+        return "aarch64-apple-darwin"
+    if "macosx" in tag:
+        return "x86_64-apple-darwin"
+    return platform_tag
+
+
+def build_pip_install_cmd(dependencies, target_dir, server_py_ver, server_platform, use_uv=None):
+    """
+    Build the subprocess command to install `dependencies` into `target_dir` targeting
+    `(server_py_ver, server_platform)`. Automatically falls back to `uv pip install`
+    when running inside a seedless `uv` virtualenv without `pip`.
+    """
+    local_py_ver, local_platform = get_local_runtime_info()
+    cross_target = (server_py_ver != local_py_ver) or (server_platform != local_platform)
+
+    if use_uv is None:
+        use_uv = not _pip_module_available() and shutil.which("uv") is not None
+
+    if use_uv:
+        cmd = [
+            shutil.which("uv") or "uv",
+            "pip",
+            "install",
+            "--quiet",
+            "--target",
+            target_dir,
+            "--python-version",
+            server_py_ver,
+            "--python-platform",
+            _platform_to_uv_platform(server_platform),
+            "--only-binary",
+            ":all:",
+        ]
+        cmd.extend(dependencies)
+        return cmd
+
+    pip_exe = (
+        [sys.executable, "-m", "pip"]
+        if _pip_module_available()
+        else [shutil.which("pip") or "pip"]
+    )
+    cmd = pip_exe + [
+        "install",
+        "--quiet",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--target",
+        target_dir,
+        "--upgrade",
+    ]
+    if cross_target:
+        cmd.extend(
+            [
+                "--python-version",
+                server_py_ver,
+                "--platform",
+                server_platform,
+                "--implementation",
+                "cp",
+                "--only-binary=:all:",
+            ]
+        )
+    cmd.extend(dependencies)
+    return cmd
+
+
+def run_wheelhouse_install(dependencies, target_dir, server_py_ver="3.11", server_platform="win_amd64"):
+    """Run `pip install --target` (or `uv pip install --target`) into `target_dir`."""
+    norm_deps = normalize_dependency_list(dependencies)
+    if not norm_deps:
+        return
+    os.makedirs(target_dir, exist_ok=True)
+    cmd = build_pip_install_cmd(norm_deps, target_dir, server_py_ver, server_platform)
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"Failed to stage dependencies {norm_deps} for Python {server_py_ver} ({server_platform}):\n{detail}"
+        )
+
+
+def stage_dependencies_dir(
+    project_root,
+    dependencies,
+    server_py_ver,
+    server_platform,
+    force=False,
+):
+    """
+    Stage `dependencies` into `<project_root>/.revit-rpc/site-packages`, skipping `pip`
+    when `<project_root>/.revit-rpc/lock.json` matches the computed `dep_hash`.
+    """
+    norm_deps = normalize_dependency_list(dependencies)
+    if not norm_deps:
+        return None
+
+    cache_dir = os.path.join(project_root, ".revit-rpc")
+    site_packages_dir = os.path.join(cache_dir, "site-packages")
+    lock_file = os.path.join(cache_dir, "lock.json")
+
+    expected_hash = compute_deps_hash(norm_deps, server_py_ver, server_platform)
+
+    if not force and os.path.isdir(site_packages_dir) and os.path.isfile(lock_file):
+        try:
+            with open(lock_file, "r", encoding="utf-8") as fh:
+                lock_data = json.load(fh)
+            if lock_data.get("hash") == expected_hash:
+                return site_packages_dir
+        except (OSError, ValueError):
+            pass
+
+    os.makedirs(site_packages_dir, exist_ok=True)
+    run_wheelhouse_install(norm_deps, site_packages_dir, server_py_ver, server_platform)
+
+    lock_payload = {
+        "hash": expected_hash,
+        "dependencies": norm_deps,
+        "python_version": server_py_ver,
+        "platform": server_platform,
+    }
+    try:
+        with open(lock_file, "w", encoding="utf-8") as fh:
+            json.dump(lock_payload, fh, indent=2)
+    except OSError:
+        pass
+
+    return site_packages_dir
+
+
+def ensure_cached_wheelhouse_zip(
+    dependencies,
+    server_py_ver="3.11",
+    server_platform="win_amd64",
+    force=False,
+    cache_root=None,
+):
+    """
+    Build (or load from `<cache_root>/deps/dependencies-<dep_hash>.zip`) a zipped
+    wheelhouse targeting `(server_py_ver, server_platform)`.
+    Returns `(dep_hash, zip_bytes, zip_path)`.
+    """
+    norm_deps = normalize_dependency_list(dependencies)
+    if not norm_deps:
+        return None, None, None
+
+    dep_hash = compute_deps_hash(norm_deps, server_py_ver, server_platform)
+    deps_cache_dir = os.path.join(get_cache_root(cache_root), "deps")
+    os.makedirs(deps_cache_dir, exist_ok=True)
+    zip_path = os.path.join(deps_cache_dir, f"dependencies-{dep_hash}.zip")
+
+    if not force and os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0:
+        with open(zip_path, "rb") as fh:
+            return dep_hash, fh.read(), zip_path
+
+    tmp_dir = tempfile.mkdtemp(prefix="revit_wire_deps_")
+    try:
+        wheelhouse_dir = os.path.join(tmp_dir, "wheelhouse")
+        os.makedirs(wheelhouse_dir, exist_ok=True)
+        run_wheelhouse_install(norm_deps, wheelhouse_dir, server_py_ver, server_platform)
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for root, dirs, files in os.walk(wheelhouse_dir):
+                dirs[:] = [d for d in dirs if d != "__pycache__"]
+                for fname in files:
+                    if fname.endswith((".pyc", ".pyo")):
+                        continue
+                    full_path = os.path.join(root, fname)
+                    rel_path = os.path.relpath(full_path, wheelhouse_dir).replace("\\", "/")
+                    zf.write(full_path, arcname=rel_path)
+
+        zip_bytes = buf.getvalue()
+        try:
+            with open(zip_path, "wb") as fh:
+                fh.write(zip_bytes)
+        except OSError:
+            pass
+        return dep_hash, zip_bytes, zip_path
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def find_client_distribution_spec(module_name):
+    """Find the package requirement spec (`name==version`) providing top-level `module_name`."""
+    top_pkg = module_name.split(".", 1)[0]
+    try:
+        pkg_to_dists = importlib.metadata.packages_distributions()
+        dists = pkg_to_dists.get(top_pkg) or []
+        if dists:
+            dist_name = dists[0]
+            version = importlib.metadata.version(dist_name)
+            return f"{dist_name}=={version}"
+    except Exception:
+        pass
+
+    try:
+        version = importlib.metadata.version(top_pkg)
+        return f"{top_pkg}=={version}"
+    except Exception:
+        return top_pkg
+
+
+def get_client_site_packages():
+    """Return existing `site-packages` directories from the active client Python environment."""
+    candidates = []
+    try:
+        for p in site.getsitepackages():
+            if os.path.isdir(p) and "site-packages" in p.lower() and p not in candidates:
+                candidates.append(p)
+    except AttributeError:
+        pass
+
+    try:
+        user_site = site.getusersitepackages()
+        if isinstance(user_site, str) and os.path.isdir(user_site) and user_site not in candidates:
+            candidates.append(user_site)
+    except AttributeError:
+        pass
+
+    for p in sys.path:
+        if p and os.path.isdir(p) and "site-packages" in p.lower() and p not in candidates:
+            candidates.append(p)
+
+    return candidates
+

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ApplicationPackage
+  SchemaVersion="1.0"
+  AutodeskProduct="Revit"
+  ProductType="Application"
+  Name="OmniScript"
+  AppVersion="1.0.0"
+  Description="Universal Python Execution Engine for Revit Design Automation"
+  Author="Jonas Hoyer">
+  <CompanyDetails Name="Jonas Hoyer" />
+  <Components Description="Revit 2026 Component">
+    <RuntimeRequirements OS="Win64" Platform="Revit" SeriesMin="R2025" SeriesMax="R2026" />
+    <ComponentEntry
+      AppName="OmniScript"
+      ModuleName="./Contents/OmniScript.addin"
+      AppDescription="OmniScript DA Plugin"
+      LoadOnRevitStartup="True" />
+  </Components>
+</ApplicationPackage>
+

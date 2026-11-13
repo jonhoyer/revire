@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "revit-rpc"
+version = "0.2.0"
+description = "Live HTTP RPC bridge, CLI, and remote staging runner for executing Python scripts, packages, and GitHub repositories inside Autodesk Revit."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [
+    { name = "Lucas Hoyer" }
+]
+dependencies = [
+    "revit-wire>=0.1.0",
+]
+
+[project.optional-dependencies]
+da = [
+    "revit-da-runner>=0.1.0",
+]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+revit-rpc = "revit_rpc.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["revit_rpc*"]
+

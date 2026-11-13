@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<RevitAddIns>
+  <AddIn Type="DBApplication">
+    <Name>OmniScript</Name>
+    <Assembly>.\OmniScript.dll</Assembly>
+    <AddInId>5BCE48B2-7CC0-42CA-B0C2-D5CA31413736</AddInId>
+    <FullClassName>OmniScript.ExternalApplication</FullClassName>
+    <VendorId>Jonas Hoyer</VendorId>
+    <VendorDescription>Jonas Hoyer - OmniScript Universal Python Execution Engine</VendorDescription>
+  </AddIn>
+</RevitAddIns>
+
