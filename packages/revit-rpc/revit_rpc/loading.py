@@ -46,7 +46,11 @@ def _is_installed_package(module):
     origin = getattr(module, "__file__", None)
     if not origin:
         paths = getattr(module, "__path__", None)
-        origin = next(iter(paths), None) if paths else None
+        if paths:
+            try:
+                origin = next(iter(paths), None)
+            except KeyError:
+                return False
     if not origin:
         return False
 
@@ -120,6 +124,7 @@ def _resolve_package_context(path):
 
 def purge_user_modules():
     """Drop every purgeable user module imported since server startup."""
+    to_purge = []
     for name in [n for n in sys.modules if n not in _STARTUP_MODULES]:
         if (
             name in ("revit_rpc", "revit_wire")
@@ -130,6 +135,9 @@ def purge_user_modules():
         module = sys.modules.get(name)
         if module is not None and _is_installed_package(module):
             continue
+        to_purge.append(name)
+
+    for name in reversed(to_purge):
         module = sys.modules.pop(name, None)
         if module is None:
             continue
