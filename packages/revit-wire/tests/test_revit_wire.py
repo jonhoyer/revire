@@ -174,3 +174,42 @@ def test_uv_pip_fallback_and_wheelhouse_zip_caching(tmp_path):
         assert h1 == h2
         assert z1 == z2
 
+
+def test_github_token_fallback_to_gh_cli(monkeypatch):
+    from types import SimpleNamespace
+    from revit_wire.packaging import _resolve_github_token
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+
+    fake_proc = SimpleNamespace(returncode=0, stdout="gho_cli_token_123\n")
+    with patch("revit_wire.packaging.subprocess.run", return_value=fake_proc) as run_mock:
+        assert _resolve_github_token() == "gho_cli_token_123"
+        run_mock.assert_called_once()
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_env_token_456")
+    assert _resolve_github_token() == "ghp_env_token_456"
+    assert _resolve_github_token("ghp_explicit_789") == "ghp_explicit_789"
+
+
+def test_github_slashed_branch_name_resolution(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("acme-checks-proj-deadbeef/subpkg/__main__.py", "result = 'tower-a'\n")
+    zip_bytes = buf.getvalue()
+
+    def fake_resolve_sha(owner, repo, ref=None, github_token=None):
+        return "deadbeef1234" if ref == "proj/tower-a" else None
+
+    with patch("revit_wire.packaging.resolve_github_commit_sha", side_effect=fake_resolve_sha), patch(
+        "revit_wire.packaging.fetch_github_repo_zip", return_value=zip_bytes
+    ) as fetch_mock:
+        resolved = resolve_target(
+            "https://github.com/acme/revit-checks-projects/tree/proj/tower-a/subpkg",
+            cache_root=str(tmp_path),
+        )
+        assert resolved.entry_file.endswith("__main__.py")
+        fetch_mock.assert_called_once()
+        assert fetch_mock.call_args.kwargs["ref"] == "deadbeef1234"
+
+

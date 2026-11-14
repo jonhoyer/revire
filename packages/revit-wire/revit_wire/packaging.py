@@ -394,13 +394,50 @@ def parse_github_url(url):
     return owner, repo, ref, subpath, is_blob
 
 
-def _get_github_headers(github_token=None, accept="application/vnd.github+json"):
+def _resolve_github_token(github_token=None):
+    """
+    Resolve a GitHub token from:
+      1. Explicit `github_token` argument
+      2. `GITHUB_TOKEN` or `GH_TOKEN` environment variables
+      3. Optional OS keychain entry (`keyring` under service `'revit-da-runner'`, key `'GITHUB_TOKEN'`)
+      4. Active GitHub CLI session (`gh auth token`), if `gh` is installed and authenticated
+    """
     token = (
         github_token
         or os.environ.get("GITHUB_TOKEN")
         or os.environ.get("GH_TOKEN")
         or ""
     ).strip()
+    if token:
+        return token
+
+    try:
+        import keyring
+
+        kr_token = (keyring.get_password("revit-da-runner", "GITHUB_TOKEN") or "").strip()
+        if kr_token:
+            return kr_token
+    except Exception:
+        pass
+
+    try:
+        proc = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+
+    return ""
+
+
+def _get_github_headers(github_token=None, accept="application/vnd.github+json"):
+    token = _resolve_github_token(github_token)
     headers = {
         "Accept": accept,
         "User-Agent": "revire-revit-wire",
@@ -445,15 +482,35 @@ def fetch_github_repo_zip(owner, repo, ref=None, github_token=None):
         if e.code == 404:
             raise FileNotFoundError(
                 f"GitHub repository '{owner}/{repo}' (ref='{ref or 'default'}') was not found (404). "
-                "Ensure the repository exists and is public, or set GITHUB_TOKEN for private repositories."
+                "Ensure the repository exists and is public, or authenticate via `gh auth login` / `GITHUB_TOKEN`."
             ) from e
         if e.code in (401, 403):
             err_msg = e.read().decode("utf-8", errors="replace")
             raise PermissionError(
                 f"GitHub authentication error ({e.code}) accessing '{owner}/{repo}': {err_msg}. "
-                "Ensure GITHUB_TOKEN has access to this repository."
+                "Ensure `gh auth login` or `GITHUB_TOKEN` has access to this repository."
             ) from e
         raise RuntimeError(f"Failed to download repository '{owner}/{repo}' from GitHub ({e.code})") from e
+
+
+def _resolve_github_ref_and_sha(owner, repo, ref, subpath, is_blob=False, github_token=None):
+    """
+    Resolve `(ref, subpath, commit_sha)`, supporting branch/tag names that contain `/`
+    (e.g. `https://github.com/owner/repo/tree/proj/tower-a`).
+    """
+    commit_sha = resolve_github_commit_sha(owner, repo, ref=ref, github_token=github_token)
+    if commit_sha or not ref or not subpath:
+        return ref, subpath, commit_sha
+
+    sub_parts = [p for p in subpath.split("/") if p]
+    max_extend = len(sub_parts) - 1 if is_blob else len(sub_parts)
+    for idx in range(1, max_extend + 1):
+        cand_ref = f"{ref}/" + "/".join(sub_parts[:idx])
+        cand_sha = resolve_github_commit_sha(owner, repo, ref=cand_ref, github_token=github_token)
+        if cand_sha:
+            return cand_ref, "/".join(sub_parts[idx:]), cand_sha
+
+    return ref, subpath, None
 
 
 def fetch_and_cache_github_repo(url, github_token=None, force=False, cache_root=None):
@@ -462,8 +519,15 @@ def fetch_and_cache_github_repo(url, github_token=None, force=False, cache_root=
     reusing the cached extraction whenever the commit SHA matches.
     Returns `(repo_dir, target_path, owner, repo, commit_sha)`.
     """
-    owner, repo, ref, subpath, _ = parse_github_url(url)
-    commit_sha = None if force else resolve_github_commit_sha(owner, repo, ref=ref, github_token=github_token)
+    owner, repo, ref, subpath, is_blob = parse_github_url(url)
+    ref, subpath, commit_sha = _resolve_github_ref_and_sha(
+        owner,
+        repo,
+        ref,
+        subpath,
+        is_blob=is_blob,
+        github_token=github_token,
+    )
 
     base_cache = os.path.join(get_cache_root(cache_root), "github")
     os.makedirs(base_cache, exist_ok=True)
