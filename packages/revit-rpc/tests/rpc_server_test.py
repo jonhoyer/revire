@@ -65,3 +65,45 @@ def test_revit_execution_handler_output_capture_and_streaming_events():
     assert hasattr(builtins, "app")
     assert hasattr(builtins, "files")
 
+
+def test_revit_execution_handler_sanitizes_and_restores_pythonhome_and_pythonpath(monkeypatch, tmp_path):
+    """Verify host PYTHONHOME/PYTHONPATH/PYTHONSTARTUP are hidden during execution (so child Python processes boot cleanly) and restored afterward."""
+    import os
+    import sys
+
+    bogus_home = str(tmp_path / "bogus_revit_python_home")
+    bogus_path = str(tmp_path / "bogus_revit_python_path")
+    monkeypatch.setenv("PYTHONHOME", bogus_home)
+    monkeypatch.setenv("PYTHONPATH", bogus_path)
+    monkeypatch.setenv("PYTHONSTARTUP", str(tmp_path / "startup.py"))
+
+    job = _Job(
+        code=(
+            "import os, subprocess, sys\n"
+            "proc = subprocess.run(\n"
+            "    [sys.executable, '-c', 'import encodings, os; print(os.environ.get(\"PYTHONHOME\"))'],\n"
+            "    capture_output=True,\n"
+            "    text=True,\n"
+            ")\n"
+            "result = {\n"
+            "    'in_job_pythonhome': os.environ.get('PYTHONHOME'),\n"
+            "    'in_job_pythonpath': os.environ.get('PYTHONPATH'),\n"
+            "    'child_rc': proc.returncode,\n"
+            "    'child_out': proc.stdout.strip(),\n"
+            "}\n"
+        )
+    )
+    response = _run_and_get(job)
+
+    assert response["status"] == "success", response
+    assert response["result"] == {
+        "in_job_pythonhome": None,
+        "in_job_pythonpath": None,
+        "child_rc": 0,
+        "child_out": "None",
+    }
+    # Host process environment is restored right after the job finishes
+    assert os.environ.get("PYTHONHOME") == bogus_home
+    assert os.environ.get("PYTHONPATH") == bogus_path
+
+

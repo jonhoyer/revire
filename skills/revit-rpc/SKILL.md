@@ -55,7 +55,7 @@ python -m revit_rpc --target 9002 path/to/script.py
 python -m revit_rpc --target 2025 path/to/script.py
 python -m revit_rpc --target Hospital path/to/script.py
 
-# Persist host/port/token across terminal sessions
+# Persist host/port/token across terminal sessions (running local Revit sessions hot-rebind within ~1s)
 python -m revit_rpc --configure
 python -m revit_rpc config set host 100.64.1.25
 python -m revit_rpc config set port 9001
@@ -64,4 +64,15 @@ python -m revit_rpc config reset
 
 # Stage extra files into `files["config.json"]`
 python -m revit_rpc --file config.json path/to/package_dir
+
+# Stage explicit third-party packages for Revit's Python runtime
+python -m revit_rpc --deps openpyxl,pillow path/to/script.py
 ```
+
+---
+
+## 3. Python Environments & Third-Party Packages
+
+* **Never manipulate `sys.path` to point at `.venv/Lib/site-packages` inside scripts** — `revit-rpc` manages `site-packages` automatically:
+  * **Recommended best practice:** Match your `.venv`'s `major.minor` Python version to Revit's embedded Python (`python -m revit_rpc status` prints `python: X.Y`). When versions match locally, `revit-rpc` shares `.venv/Lib/site-packages` directly with zero staging overhead and full syntax/ABI parity.
+  * **Automatic cross-version & `--remote` safety net:** When your client `.venv` uses a different Python version than Revit (or when using `--remote`), `revit-rpc` stages ABI-matched wheels for Revit's Python runtime from `pyproject.toml`, `requirements.txt`, or `--deps`—and if none are declared, automatically scans the PyPI packages in your active `.venv` and caches Revit-compatible wheels once in `<venv>/.revit-rpc/<py_ver>-<platform>/site-packages`.

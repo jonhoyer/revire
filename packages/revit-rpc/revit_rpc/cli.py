@@ -5,6 +5,7 @@ import sys
 from .client import (
     _DEFAULT_HOST,
     _DEFAULT_PORT,
+    _normalize_client_host,
     configure,
     discover_instances,
     exec_code,
@@ -37,8 +38,9 @@ USAGE = (
     "  --local                    Use project-local .revit-rpc/config.json when saving/resetting config\n"
     "  --timeout <seconds>        Optional execution timeout in seconds (default: unlimited)\n"
     "  --file <name=path|path>    Stage an auxiliary file into the `files` builtin dict\n"
+    "  -d, --deps <pkg[,pkg...]>  Additional pip packages to stage for Revit's Python runtime\n"
     "  --remote                   Force content-addressed remote file/dependency staging\n"
-    "  --no-deps                  Skip installing pyproject.toml / requirements.txt dependencies\n"
+    "  --no-deps                  Skip installing pyproject.toml / requirements.txt / .venv dependencies\n"
     "  --force-deps, --no-cache   Force rebuilding/re-uploading cached dependencies and files\n"
     "  -h, --help                 Show this help message and exit"
 )
@@ -59,6 +61,7 @@ def _parse_cli_args(argv):
         "token": None,
         "timeout": None,
         "extra_files": [],
+        "dependencies": [],
         "remote": None,
         "save_config": False,
         "configure": False,
@@ -128,6 +131,13 @@ def _parse_cli_args(argv):
                 opts["extra_files"].append(argv[i])
             elif arg.startswith("--file="):
                 opts["extra_files"].append(arg.split("=", 1)[1])
+            elif arg in ("-d", "--deps", "--dependencies"):
+                if i + 1 >= len(argv):
+                    raise ValueError(f"{arg} requires a package specification argument.")
+                i += 1
+                opts["dependencies"].append(argv[i])
+            elif arg.startswith(("--deps=", "--dependencies=")):
+                opts["dependencies"].append(arg.split("=", 1)[1])
             elif arg in ("-h", "--help"):
                 print(USAGE)
                 sys.exit(0)
@@ -197,8 +207,12 @@ def _handle_config_subcommand(sub_args, project_local=False):
 
 def _handle_status(opts):
     cfg = load_config()
-    target_host = opts["host"] or os.environ.get("REVIT_RPC_HOST") or cfg.get("host") or _DEFAULT_HOST
-    start_port = opts["port"] or _DEFAULT_PORT
+    target_host = _normalize_client_host(
+        opts["host"] or os.environ.get("REVIT_RPC_HOST") or cfg.get("host") or _DEFAULT_HOST
+    )
+    start_port = int(
+        opts["port"] or os.environ.get("REVIT_RPC_PORT") or cfg.get("port") or _DEFAULT_PORT
+    )
     count = 1 if opts["port"] is not None else 5
     instances = discover_instances(
         host=target_host,
@@ -287,6 +301,9 @@ def main(argv=None):
         return
 
     if opts["target"] is not None:
+        extra_run_kw = dict(extra_target_kw)
+        if opts["dependencies"]:
+            extra_run_kw["dependencies"] = opts["dependencies"]
         try:
             result = run(
                 opts["target"],
@@ -301,7 +318,7 @@ def main(argv=None):
                 is_module=opts["is_module"],
                 extra_files=opts["extra_files"] or None,
                 remote=opts["remote"],
-                **extra_target_kw,
+                **extra_run_kw,
             )
             if opts["is_module"]:
                 if isinstance(result, int) and result != 0:

@@ -23,7 +23,7 @@ python -m revit_rpc -c "result = doc.Title"
 
 ## Persistent Configuration & Multi-Revit Discovery
 
-* **Persistent Host/Port Configuration** (stored in `%LOCALAPPDATA%\revit-rpc\config.json` on Windows or `~/.config/revit-rpc/config.json` on macOS/Linux, or project-local `.revit-rpc/config.json` with `--local`):
+* **Persistent & Live-Reloaded Host/Port/Token Configuration** (stored in `%LOCALAPPDATA%\revit-rpc\config.json` on Windows or `~/.config/revit-rpc/config.json` on macOS/Linux, or project-local `.revit-rpc/config.json` with `--local`). Running Revit sessions on the same machine automatically detect global `config.json` changes within ~1 second and hot-rebind their listening host/port/token without restarting Revit:
   ```bash
   # Interactive setup prompt
   python -m revit_rpc --configure

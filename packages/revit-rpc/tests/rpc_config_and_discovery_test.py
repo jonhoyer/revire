@@ -152,3 +152,108 @@ def test_multi_server_port_autoincrement_discovery_target_and_fallback(tmp_path,
             httpd2.shutdown()
             httpd2.server_close()
         client_module._autodetected_port_by_host.clear()
+
+
+def test_wildcard_host_normalization_in_client(tmp_path, monkeypatch):
+    """Verify server wildcard bind hosts (`0.0.0.0`, `::`) normalize to loopback on client connect."""
+    cfg_file = tmp_path / "wildcard_config.json"
+    monkeypatch.setenv("REVIT_RPC_CONFIG_PATH", str(cfg_file))
+    monkeypatch.setattr(client_module, "HOST", "127.0.0.1")
+    monkeypatch.setattr(client_module, "PORT", 9001)
+
+    save_config({"host": "0.0.0.0", "port": 9235})
+    base_url, _ = client_module._resolve_endpoint()
+    assert base_url == "http://127.0.0.1:9235"
+    assert client_module._is_remote_endpoint() is False
+
+    save_config({"host": "::", "port": 9236})
+    base_url_v6, _ = client_module._resolve_endpoint()
+    assert base_url_v6 == "http://[::1]:9236"
+    assert client_module._is_remote_endpoint() is False
+
+
+def test_live_dynamic_port_token_and_multi_session_hot_rebind(tmp_path, monkeypatch):
+    """
+    Verify running Revit RPC server session(s) automatically detect `config.json` edits made
+    via CLI (`revit-rpc config set ...`) and hot-rebind without restarting Revit:
+      1. Two concurrent sessions bind `9240` and `9241` from initial config.
+      2. `revit-rpc config set port 9250` migrates both live sessions to `9250` and `9251` and closes `9240`/`9241`.
+      3. `revit-rpc config set token <secret>` enforces Bearer auth live without a rebind.
+      4. Setting a non-local IP (`192.0.2.1`) rolls back cleanly so local sessions remain reachable.
+    """
+    cfg_file = tmp_path / "live_config.json"
+    monkeypatch.setenv("REVIT_RPC_CONFIG_PATH", str(cfg_file))
+    monkeypatch.setattr(client_module, "HOST", "127.0.0.1")
+    monkeypatch.setattr(client_module, "PORT", 9001)
+    monkeypatch.setattr(server_module, "CONFIG_WATCH_INTERVAL", 0.05)
+    server_module._stop_server.clear()
+
+    save_config({"host": "127.0.0.1", "port": 9240})
+
+    stop_evt = threading.Event()
+    t1 = threading.Thread(
+        target=server_module._serve,
+        kwargs={"auto_increment": True, "stop_event": stop_evt, "poll_interval": 0.05},
+        daemon=True,
+    )
+    t2 = threading.Thread(
+        target=server_module._serve,
+        kwargs={"auto_increment": True, "stop_event": stop_evt, "poll_interval": 0.05},
+        daemon=True,
+    )
+    t1.start()
+    time.sleep(0.08)
+    t2.start()
+
+    def wait_for_ports(expected_ports, start_port, token=None, timeout_s=3.0):
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            found = [
+                i["port"]
+                for i in discover_instances(host="127.0.0.1", start_port=start_port, count=4, token=token, timeout=0.15)
+            ]
+            if found == expected_ports:
+                return True
+            time.sleep(0.05)
+        return False
+
+    try:
+        assert wait_for_ports([9240, 9241], start_port=9240)
+
+        # 1. Dynamically change port via CLI -> both running sessions hot-rebind to 9250 & 9251
+        with patch("sys.stdout", io.StringIO()):
+            cli.main(["config", "set", "port", "9250"])
+
+        assert wait_for_ports([9250, 9251], start_port=9250)
+        assert client_module.probe_instance("127.0.0.1", 9240, timeout=0.1) is None
+        assert client_module.probe_instance("127.0.0.1", 9241, timeout=0.1) is None
+        assert exec_code("20 + 22") == 42
+
+        # 2. Dynamically set Bearer token via CLI -> enforced live without socket restart
+        with patch("sys.stdout", io.StringIO()):
+            cli.main(["config", "set", "token", "hot-secret-xyz"])
+        time.sleep(0.15)
+
+        assert client_module.probe_instance("127.0.0.1", 9250, token=None, timeout=0.15) is None
+        assert client_module.probe_instance("127.0.0.1", 9250, token="hot-secret-xyz", timeout=0.15) is not None
+        assert exec_code("100 + 23") == 123
+
+        # 3. Setting a non-local remote IP (TEST-NET-1 `192.0.2.1`) rolls back cleanly to 127.0.0.1:9250/9251
+        with patch("sys.stdout", io.StringIO()):
+            cli.main(["config", "set", "host", "192.0.2.1"])
+        time.sleep(0.25)
+
+        assert client_module.probe_instance("127.0.0.1", 9250, token="hot-secret-xyz", timeout=0.15) is not None
+        assert client_module.probe_instance("127.0.0.1", 9251, token="hot-secret-xyz", timeout=0.15) is not None
+
+        # 4. Switching back to 127.0.0.1 on a new port 9260 migrates cleanly again
+        with patch("sys.stdout", io.StringIO()):
+            cli.main(["config", "set", "host", "127.0.0.1"])
+            cli.main(["config", "set", "port", "9260"])
+
+        assert wait_for_ports([9260, 9261], start_port=9260, token="hot-secret-xyz")
+    finally:
+        stop_evt.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+

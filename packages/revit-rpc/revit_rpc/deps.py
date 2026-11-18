@@ -1,7 +1,9 @@
 """
 Target resolution and dependency management for `revit-rpc`, backed by `revit_wire.packaging`.
 """
+import json
 import os
+import sys
 
 from revit_wire.packaging import (
     ResolvedTarget,
@@ -12,6 +14,7 @@ from revit_wire.packaging import (
     compute_project_manifest,
     discover_package_entry,
     discover_project_dependencies,
+    discover_venv_pypi_packages,
     ensure_cached_wheelhouse_zip,
     fetch_and_cache_github_repo,
     find_client_distribution_spec,
@@ -22,6 +25,7 @@ from revit_wire.packaging import (
     get_local_runtime_info,
     is_github_url,
     is_valid_module_name,
+    is_virtual_environment,
     iter_project_files,
     normalize_dependency_list,
     parse_github_url,
@@ -36,16 +40,92 @@ from revit_wire.packaging import (
 
 
 def get_server_runtime_info(host=None, port=None, url=None, token=None):
-    """Query the Revit RPC server for its `(python_version, platform_tag)`."""
-    from .client import get_server_info
+    """Query the Revit RPC server for its `(python_version, platform_tag)` (cached per endpoint URL)."""
+    from .client import _resolve_endpoint, _runtime_info_by_url, get_server_info
+
+    try:
+        pre_url, _ = _resolve_endpoint(host=host, port=port, url=url, token=token)
+        cached = _runtime_info_by_url.get(pre_url)
+        if cached is not None:
+            return cached
+    except Exception:
+        pass
 
     try:
         info = get_server_info(host=host, port=port, url=url, token=token)
         if isinstance(info, dict) and info.get("python_version") and info.get("platform"):
-            return str(info["python_version"]), str(info["platform"])
+            runtime = (str(info["python_version"]), str(info["platform"]))
+            try:
+                resolved_url, _ = _resolve_endpoint(host=host, port=port, url=url, token=token)
+                _runtime_info_by_url[resolved_url] = runtime
+            except Exception:
+                pass
+            return runtime
     except Exception:
         pass
     return get_local_runtime_info()
+
+
+def stage_venv_dependencies(
+    server_py_ver,
+    server_platform,
+    force=False,
+    venv_prefix=None,
+    packages=None,
+):
+    """
+    Stage PyPI packages installed in the active `.venv` into
+    `<venv>/.revit-rpc/<server_py_ver>-<server_platform>/site-packages`,
+    skipping `pip` when `lock.json` matches the computed `dep_hash`.
+    """
+    raw_pkgs = discover_venv_pypi_packages() if packages is None else packages
+    norm_deps = normalize_dependency_list(raw_pkgs)
+    if not norm_deps:
+        return None
+
+    base_prefix = os.path.abspath(venv_prefix or sys.prefix)
+    cache_dir = os.path.join(base_prefix, ".revit-rpc", f"{server_py_ver}-{server_platform}")
+    site_packages_dir = os.path.join(cache_dir, "site-packages")
+    lock_file = os.path.join(cache_dir, "lock.json")
+
+    expected_hash = compute_deps_hash(norm_deps, server_py_ver, server_platform)
+
+    if not force and os.path.isdir(site_packages_dir) and os.path.isfile(lock_file):
+        try:
+            with open(lock_file, "r", encoding="utf-8") as fh:
+                lock_data = json.load(fh)
+            if lock_data.get("hash") == expected_hash:
+                return site_packages_dir
+        except (OSError, ValueError):
+            pass
+
+    print(
+        f"Staging {len(norm_deps)} .venv package(s) for Revit Python {server_py_ver} ({server_platform})...",
+        file=sys.stderr,
+        flush=True,
+    )
+    os.makedirs(site_packages_dir, exist_ok=True)
+    run_wheelhouse_install(
+        norm_deps,
+        site_packages_dir,
+        server_py_ver,
+        server_platform,
+        skip_unavailable=True,
+    )
+
+    lock_payload = {
+        "hash": expected_hash,
+        "dependencies": norm_deps,
+        "python_version": server_py_ver,
+        "platform": server_platform,
+    }
+    try:
+        with open(lock_file, "w", encoding="utf-8") as fh:
+            json.dump(lock_payload, fh, indent=2)
+    except OSError:
+        pass
+
+    return site_packages_dir
 
 
 def stage_dependencies(
@@ -108,6 +188,7 @@ __all__ = [
     "compute_project_manifest",
     "discover_package_entry",
     "discover_project_dependencies",
+    "discover_venv_pypi_packages",
     "ensure_cached_wheelhouse_zip",
     "ensure_dependencies",
     "fetch_and_cache_github_repo",
@@ -120,6 +201,7 @@ __all__ = [
     "get_server_runtime_info",
     "is_github_url",
     "is_valid_module_name",
+    "is_virtual_environment",
     "iter_project_files",
     "normalize_dependency_list",
     "parse_github_url",
@@ -130,6 +212,7 @@ __all__ = [
     "run_wheelhouse_install",
     "stage_dependencies",
     "stage_dependencies_dir",
+    "stage_venv_dependencies",
     "zip_project_directory",
 ]
 

@@ -135,3 +135,69 @@ def test_ensure_dependencies_caches_with_lock_file(tmp_path):
         deps.ensure_dependencies(str(tmp_path), force=True)
         assert mock_run.call_count == 2
 
+
+def test_stage_venv_dependencies_caches_in_venv_revit_rpc_dir(tmp_path):
+    fake_venv = tmp_path / ".venv"
+    fake_venv.mkdir()
+
+    mock_proc = MagicMock(returncode=0, stdout="", stderr="")
+    with patch("revit_wire.packaging.subprocess.run", return_value=mock_proc) as mock_run:
+        sp1 = deps.stage_venv_dependencies(
+            "3.11",
+            "win_amd64",
+            venv_prefix=str(fake_venv),
+            packages=["openpyxl", "Pillow"],
+        )
+        expected_dir = fake_venv / ".revit-rpc" / "3.11-win_amd64" / "site-packages"
+        assert sp1 == str(expected_dir)
+        assert (fake_venv / ".revit-rpc" / "3.11-win_amd64" / "lock.json").is_file()
+        assert mock_run.call_count == 1
+
+        # Second call with unchanged package set hits lock.json without invoking pip/uv
+        sp2 = deps.stage_venv_dependencies(
+            "3.11",
+            "win_amd64",
+            venv_prefix=str(fake_venv),
+            packages=["openpyxl", "Pillow"],
+        )
+        assert sp2 == sp1
+        assert mock_run.call_count == 1
+
+
+def test_run_shares_client_site_packages_on_match_and_stages_venv_on_mismatch(tmp_path):
+    from revit_rpc import client as client_module
+
+    script = tmp_path / "standalone.py"
+    script.write_text("result = 'ok'\n", encoding="utf-8")
+
+    local_ver, local_plat = deps.get_local_runtime_info()
+    mismatched_ver = "3.9" if local_ver != "3.9" else "3.11"
+    fake_client_sp = str(tmp_path / "client_venv_site_packages")
+    fake_staged_venv_sp = str(tmp_path / "staged_39_site_packages")
+
+    # 1. Matching Python version -> shares client site-packages directly, zero venv re-staging
+    with patch("revit_rpc.deps.get_server_runtime_info", return_value=(local_ver, local_plat)), patch(
+        "revit_rpc.client.get_client_site_packages", return_value=[fake_client_sp]
+    ), patch("revit_rpc.deps.stage_venv_dependencies") as mock_stage_venv, patch.object(
+        client_module, "_post", return_value="ok"
+    ) as mock_post:
+        assert client_module.run(str(script)) == "ok"
+        mock_stage_venv.assert_not_called()
+        sent_paths = mock_post.call_args.args[1]["paths"]
+        assert fake_client_sp in sent_paths
+
+    # 2. Mismatched Python version (no pyproject.toml) -> omits client site-packages and stages .venv wheels
+    with patch("revit_rpc.deps.get_server_runtime_info", return_value=(mismatched_ver, local_plat)), patch(
+        "revit_rpc.client.get_client_site_packages", return_value=[fake_client_sp]
+    ), patch(
+        "revit_rpc.deps.stage_venv_dependencies", return_value=fake_staged_venv_sp
+    ) as mock_stage_venv, patch.object(
+        client_module, "_post", return_value="ok"
+    ) as mock_post:
+        assert client_module.run(str(script)) == "ok"
+        mock_stage_venv.assert_called_once_with(mismatched_ver, local_plat, force=False)
+        sent_paths = mock_post.call_args.args[1]["paths"]
+        assert fake_staged_venv_sp in sent_paths
+        assert fake_client_sp not in sent_paths
+
+

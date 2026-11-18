@@ -27,6 +27,7 @@ from .utils import _get_clean_traceback, ensure_valid_std_streams
 HOST = "127.0.0.1"
 PORT = 9001
 DEFAULT_PORT_SCAN_COUNT = 10
+CONFIG_WATCH_INTERVAL = 1.0
 
 _queue = queue.Queue()
 
@@ -35,6 +36,7 @@ _bridge_event = None
 _httpd = None
 _active_port = None
 _server_token = None
+_stop_server = threading.Event()
 _host_metadata = {
     "version": None,
     "document": None,
@@ -43,10 +45,48 @@ _host_metadata = {
 _interactive_namespace = {"__builtins__": builtins}
 
 
+def _is_loopback_bind_host(host_str):
+    h = (host_str or "").strip().lower()
+    return h in ("127.0.0.1", "localhost", "::1", "[::1]")
+
+
+def _get_global_config_stat_and_data(prev_sig=None, prev_cfg=None):
+    """Return `(stat_sig, cfg_dict)` for global `config.json`, re-reading disk only when changed."""
+    try:
+        from . import client as client_mod
+
+        cfg_path = client_mod.get_config_path(project_local=False)
+        gen = getattr(client_mod, "_config_generation", 0)
+        try:
+            st = os.stat(cfg_path)
+            sig = (st.st_mtime_ns, st.st_size, gen)
+        except OSError:
+            sig = (None, None, gen)
+        if sig == prev_sig and prev_cfg is not None:
+            return sig, prev_cfg
+        data = client_mod._read_json_file(cfg_path) if sig[0] is not None else {}
+        return sig, data
+    except Exception:
+        return None, {}
+
+
 class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer that prevents duplicate port binding on Windows so port auto-increment works reliably."""
+    """ThreadingHTTPServer that prevents duplicate port binding on Windows and hot-reloads global `config.json`."""
 
     allow_reuse_address = sys.platform != "win32"
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._watch_config = False
+        self._explicit_host = None
+        self._explicit_port = None
+        self._configured_target = None
+        self._config_sig = None
+        self._config_data = None
+        self._last_config_check = 0.0
+        self._rebind_requested = False
+        self._stop_event = None
+        self._shutdown_triggered = False
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
 
     def server_bind(self):
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -55,6 +95,37 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
             except OSError:
                 pass
         return super().server_bind()
+
+    def _check_config_reload(self):
+        sig, cfg = _get_global_config_stat_and_data(self._config_sig, self._config_data)
+        if sig == self._config_sig and self._config_data is not None:
+            return
+        self._config_sig = sig
+        self._config_data = cfg
+        if not self._watch_config or self._rebind_requested or self._shutdown_triggered:
+            return
+        desired_target = _resolve_server_bind_config(
+            host=self._explicit_host,
+            port=self._explicit_port,
+            cfg=cfg,
+        )
+        if self._configured_target is not None and desired_target != self._configured_target:
+            self._rebind_requested = True
+            self._shutdown_triggered = True
+            threading.Thread(target=self.shutdown, daemon=True).start()
+
+    def service_actions(self):
+        super().service_actions()
+        if not self._shutdown_triggered and (
+            _stop_server.is_set() or (self._stop_event is not None and self._stop_event.is_set())
+        ):
+            self._shutdown_triggered = True
+            threading.Thread(target=self.shutdown, daemon=True).start()
+            return
+        now = time.monotonic()
+        if now - self._last_config_check >= CONFIG_WATCH_INTERVAL:
+            self._last_config_check = now
+            self._check_config_reload()
 
 
 def _update_host_metadata(uiapp):
@@ -215,6 +286,28 @@ class _Job:
         self.response = None
 
 
+_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP")
+
+
+class _SanitizedPythonEnv:
+    """Temporarily clear host PYTHONHOME/PYTHONPATH/PYTHONSTARTUP during script execution so child Python subprocesses start cleanly."""
+
+    def __enter__(self):
+        self._saved = {}
+        for key in _PYTHON_ENV_VARS:
+            if key in os.environ:
+                self._saved[key] = os.environ.pop(key)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        for key in _PYTHON_ENV_VARS:
+            if key in self._saved:
+                os.environ[key] = self._saved[key]
+            else:
+                os.environ.pop(key, None)
+        return False
+
+
 def _execute_job(job, uiapp):
     ensure_valid_std_streams()
     _setup_sys_variables(uiapp, files=job.files)
@@ -235,7 +328,8 @@ def _execute_job(job, uiapp):
                 return _run_code(job.code)
             return run_as_main(job.file, argv=job.argv, cwd=job.cwd)
 
-        result, warning = run_guarded(doc, uiapp, call)
+        with _SanitizedPythonEnv():
+            result, warning = run_guarded(doc, uiapp, call)
         json.dumps(result, default=_reject_non_json)
 
         response = {
@@ -442,7 +536,11 @@ class _RPCHandler(BaseHTTPRequestHandler):
         pass
 
     def _check_auth(self):
-        expected = _server_token or os.environ.get("REVIT_RPC_TOKEN")
+        srv_cfg = getattr(self.server, "_config_data", None)
+        if srv_cfg is None:
+            _, srv_cfg = _get_global_config_stat_and_data()
+        cfg_token = srv_cfg.get("token") if isinstance(srv_cfg, dict) else None
+        expected = _server_token or os.environ.get("REVIT_RPC_TOKEN") or cfg_token
         if not expected:
             return True
         auth_header = self.headers.get("Authorization") or ""
@@ -536,6 +634,7 @@ class _RPCHandler(BaseHTTPRequestHandler):
                 timeout = request.get("timeout")
                 dispatched = _dispatch(
                     code=request.get("code", ""),
+                    paths=request.get("paths") or [],
                     timeout=timeout,
                     stream=want_stream,
                 )
@@ -574,6 +673,7 @@ def _cleanup_server(sender=None, args=None):
     """Gracefully shut down the server and dispose Revit handles when Revit closes."""
     global _httpd, _bridge_event, _active_port
 
+    _stop_server.set()
     if _httpd is not None:
         try:
             _httpd.shutdown()
@@ -591,14 +691,9 @@ def _cleanup_server(sender=None, args=None):
         _bridge_event = None
 
 
-def _resolve_server_bind_config(host=None, port=None):
-    cfg = {}
-    try:
-        from .client import load_config
-
-        cfg = load_config()
-    except Exception:
-        cfg = {}
+def _resolve_server_bind_config(host=None, port=None, cfg=None):
+    if cfg is None:
+        _, cfg = _get_global_config_stat_and_data()
 
     h = host or os.environ.get("REVIT_RPC_HOST") or cfg.get("host") or HOST
     raw_port = port or os.environ.get("REVIT_RPC_PORT") or cfg.get("port") or PORT
@@ -621,21 +716,106 @@ def _bind_http_server(host=None, port=None, auto_increment=True, max_port_tries=
     raise last_err or OSError(f"Failed to bind Revit RPC server on {h}:{base_port}")
 
 
-def _serve(host=None, port=None, auto_increment=True, max_port_tries=DEFAULT_PORT_SCAN_COUNT):
+def _serve(
+    host=None,
+    port=None,
+    auto_increment=True,
+    max_port_tries=DEFAULT_PORT_SCAN_COUNT,
+    stop_event=None,
+    poll_interval=0.5,
+):
     global _httpd, _active_port
+    sig, cfg = _get_global_config_stat_and_data()
+    configured_target = _resolve_server_bind_config(host=host, port=port, cfg=cfg)
+
     try:
         httpd, bound_host, bound_port = _bind_http_server(
-            host=host,
-            port=port,
+            host=configured_target[0],
+            port=configured_target[1],
             auto_increment=auto_increment,
             max_port_tries=max_port_tries,
         )
+    except BaseException:
+        return
+
+    while True:
+        httpd._watch_config = True
+        httpd._explicit_host = host
+        httpd._explicit_port = port
+        httpd._configured_target = configured_target
+        httpd._config_sig = sig
+        httpd._config_data = cfg
+        httpd._stop_event = stop_event
+        httpd._last_config_check = time.monotonic()
+
         _httpd = httpd
         _active_port = bound_port
         print("Revit RPC server listening on {}:{}...".format(bound_host, bound_port))
-        httpd.serve_forever(poll_interval=0.5)
-    except BaseException:
-        pass
+        if not _is_loopback_bind_host(bound_host) and not (
+            _server_token or os.environ.get("REVIT_RPC_TOKEN") or cfg.get("token")
+        ):
+            print(
+                "WARNING: Revit RPC server is listening on non-loopback address {}:{} without a Bearer token. "
+                "Consider setting one via 'python -m revit_rpc config set token <secret>'.".format(
+                    bound_host, bound_port
+                ),
+                file=sys.stderr,
+            )
+
+        try:
+            httpd.serve_forever(poll_interval=poll_interval)
+        except BaseException:
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+            break
+
+        rebind = getattr(httpd, "_rebind_requested", False)
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
+
+        if not rebind or _stop_server.is_set() or (stop_event is not None and stop_event.is_set()):
+            if _httpd is httpd:
+                _httpd = None
+                _active_port = None
+            break
+
+        sig, cfg = _get_global_config_stat_and_data()
+        desired_target = _resolve_server_bind_config(host=host, port=port, cfg=cfg)
+        try:
+            new_httpd, new_bound_host, new_bound_port = _bind_http_server(
+                host=desired_target[0],
+                port=desired_target[1],
+                auto_increment=auto_increment,
+                max_port_tries=max_port_tries,
+            )
+            httpd = new_httpd
+            bound_host = new_bound_host
+            bound_port = new_bound_port
+            configured_target = desired_target
+        except OSError as exc:
+            print(
+                "WARNING: Failed to rebind Revit RPC server to {}:{} ({}); keeping {}:{}.".format(
+                    desired_target[0], desired_target[1], exc, bound_host, bound_port
+                ),
+                file=sys.stderr,
+            )
+            try:
+                httpd, bound_host, bound_port = _bind_http_server(
+                    host=bound_host,
+                    port=bound_port,
+                    auto_increment=auto_increment,
+                    max_port_tries=max_port_tries,
+                )
+                configured_target = desired_target
+            except OSError:
+                if _httpd is httpd:
+                    _httpd = None
+                    _active_port = None
+                break
 
 
 def start_background_server(
@@ -656,6 +836,7 @@ def start_background_server(
     if not REVIT_API_AVAILABLE or not uiapp:
         return False
 
+    _stop_server.clear()
     if token is not None:
         _server_token = token
 

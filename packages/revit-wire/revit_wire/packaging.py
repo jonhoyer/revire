@@ -53,6 +53,7 @@ _SKIP_DIRS = {
 _SKIP_EXTENSIONS = (".pyc", ".pyo", ".pyd", ".rvt", ".rfa", ".rte")
 
 _INTERNAL_PACKAGES = {"revit-rpc", "revit-wire", "revit-da-runner"}
+_PACKAGING_TOOLS = {"pip", "setuptools", "wheel", "distribute"}
 
 
 def get_cache_root(override=None):
@@ -1000,14 +1001,15 @@ def _platform_to_uv_platform(platform_tag):
 def build_pip_install_cmd(dependencies, target_dir, server_py_ver, server_platform, use_uv=None):
     """
     Build the subprocess command to install `dependencies` into `target_dir` targeting
-    `(server_py_ver, server_platform)`. Automatically falls back to `uv pip install`
-    when running inside a seedless `uv` virtualenv without `pip`.
+    `(server_py_ver, server_platform)`. Automatically prefers `uv pip install` for
+    cross-version installs when `uv` is available, or when `pip` is absent.
     """
     local_py_ver, local_platform = get_local_runtime_info()
     cross_target = (server_py_ver != local_py_ver) or (server_platform != local_platform)
 
     if use_uv is None:
-        use_uv = not _pip_module_available() and shutil.which("uv") is not None
+        has_uv = shutil.which("uv") is not None
+        use_uv = has_uv if cross_target else (not _pip_module_available() and has_uv)
 
     if use_uv:
         cmd = [
@@ -1057,18 +1059,73 @@ def build_pip_install_cmd(dependencies, target_dir, server_py_ver, server_platfo
     return cmd
 
 
-def run_wheelhouse_install(dependencies, target_dir, server_py_ver="3.11", server_platform="win_amd64"):
+def _canonicalize_pkg_name(spec):
+    base = re.split(r"[<>=!~;\[\s@]", str(spec), maxsplit=1)[0].strip()
+    return re.sub(r"[-_.]+", "-", base).lower()
+
+
+def _extract_unavailable_packages(error_output, candidate_deps):
+    """Identify candidate package specs explicitly reported as unavailable/wheel-less by pip or uv."""
+    if not error_output or not candidate_deps:
+        return []
+    by_canon = {_canonicalize_pkg_name(dep): dep for dep in candidate_deps}
+    patterns = (
+        r"No matching distribution found for\s+([A-Za-z0-9._-]+)",
+        r"satisfies the requirement\s+([A-Za-z0-9._-]+)",
+        r"no wheels for\s+([A-Za-z0-9._-]+)",
+        r"versions of\s+([A-Za-z0-9._-]+)\s+have no wheels",
+        r"([A-Za-z0-9._-]+)\s+was not found in the package registry",
+        r"([A-Za-z0-9._-]+)(?:==[^\s,]+)?\s+has no wheels",
+    )
+    found = []
+    for pat in patterns:
+        for match in re.finditer(pat, error_output, flags=re.IGNORECASE):
+            canon = _canonicalize_pkg_name(match.group(1))
+            orig = by_canon.get(canon)
+            if orig and orig not in found:
+                found.append(orig)
+    return found
+
+
+def run_wheelhouse_install(
+    dependencies,
+    target_dir,
+    server_py_ver="3.11",
+    server_platform="win_amd64",
+    skip_unavailable=False,
+):
     """Run `pip install --target` (or `uv pip install --target`) into `target_dir`."""
-    norm_deps = normalize_dependency_list(dependencies)
-    if not norm_deps:
+    remaining = normalize_dependency_list(dependencies)
+    if not remaining:
         return
     os.makedirs(target_dir, exist_ok=True)
-    cmd = build_pip_install_cmd(norm_deps, target_dir, server_py_ver, server_platform)
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
+
+    run_kwargs = {"capture_output": True, "text": True}
+    if any(k in os.environ for k in ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP")):
+        clean_env = os.environ.copy()
+        for k in ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP"):
+            clean_env.pop(k, None)
+        run_kwargs["env"] = clean_env
+
+    while remaining:
+        cmd = build_pip_install_cmd(remaining, target_dir, server_py_ver, server_platform)
+        proc = subprocess.run(cmd, **run_kwargs)
+        if proc.returncode == 0:
+            return
         detail = (proc.stderr or proc.stdout or "").strip()
+        if skip_unavailable:
+            bad_specs = _extract_unavailable_packages(detail, remaining)
+            if bad_specs:
+                for bad in bad_specs:
+                    print(
+                        f"WARNING: Skipping package '{bad}' (no prebuilt wheel available for "
+                        f"Python {server_py_ver} on {server_platform}).",
+                        file=sys.stderr,
+                    )
+                remaining = [d for d in remaining if d not in bad_specs]
+                continue
         raise RuntimeError(
-            f"Failed to stage dependencies {norm_deps} for Python {server_py_ver} ({server_platform}):\n{detail}"
+            f"Failed to stage dependencies {remaining} for Python {server_py_ver} ({server_platform}):\n{detail}"
         )
 
 
@@ -1126,6 +1183,7 @@ def ensure_cached_wheelhouse_zip(
     server_platform="win_amd64",
     force=False,
     cache_root=None,
+    skip_unavailable=False,
 ):
     """
     Build (or load from `<cache_root>/deps/dependencies-<dep_hash>.zip`) a zipped
@@ -1149,7 +1207,16 @@ def ensure_cached_wheelhouse_zip(
     try:
         wheelhouse_dir = os.path.join(tmp_dir, "wheelhouse")
         os.makedirs(wheelhouse_dir, exist_ok=True)
-        run_wheelhouse_install(norm_deps, wheelhouse_dir, server_py_ver, server_platform)
+        if skip_unavailable:
+            run_wheelhouse_install(
+                norm_deps,
+                wheelhouse_dir,
+                server_py_ver,
+                server_platform,
+                skip_unavailable=True,
+            )
+        else:
+            run_wheelhouse_install(norm_deps, wheelhouse_dir, server_py_ver, server_platform)
 
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1191,6 +1258,66 @@ def find_client_distribution_spec(module_name):
         return f"{top_pkg}=={version}"
     except Exception:
         return top_pkg
+
+
+def is_virtual_environment():
+    """Return True when the current Python interpreter is running inside a virtual environment."""
+    return (getattr(sys, "base_prefix", sys.prefix) != sys.prefix) or hasattr(sys, "real_prefix")
+
+
+def discover_venv_pypi_packages(site_dirs=None):
+    """
+    Return sorted unpinned PyPI package names installed in the active virtual environment,
+    excluding packaging tools (`pip`, `setuptools`, `wheel`), internal `revire` packages,
+    and local/editable `file://` distributions (via PEP 610 `direct_url.json`).
+    Returns `[]` when not running inside a virtual environment unless `site_dirs` is explicitly provided.
+    """
+    if site_dirs is None:
+        if not is_virtual_environment():
+            return []
+        venv_root = os.path.normcase(os.path.abspath(sys.prefix))
+        search_dirs = [
+            p
+            for p in get_client_site_packages()
+            if os.path.normcase(os.path.abspath(p)).startswith(venv_root)
+        ]
+    else:
+        search_dirs = [os.path.abspath(p) for p in site_dirs if p and os.path.isdir(p)]
+
+    if not search_dirs:
+        return []
+
+    by_canon = {}
+    for dist in importlib.metadata.distributions(path=search_dirs):
+        try:
+            raw_name = (dist.metadata.get("Name") or getattr(dist, "name", "") or "").strip()
+        except Exception:
+            raw_name = ""
+        if not raw_name:
+            continue
+
+        canon = _canonicalize_pkg_name(raw_name)
+        if not canon or canon in _INTERNAL_PACKAGES or canon in _PACKAGING_TOOLS:
+            continue
+
+        try:
+            direct_url_raw = dist.read_text("direct_url.json")
+        except Exception:
+            direct_url_raw = None
+
+        if direct_url_raw:
+            try:
+                direct_info = json.loads(direct_url_raw)
+                url = str(direct_info.get("url") or "")
+                if url.lower().startswith("file:") or "dir_info" in direct_info:
+                    continue
+            except Exception:
+                pass
+
+        if canon not in by_canon:
+            by_canon[canon] = raw_name
+
+    return [by_canon[k] for k in sorted(by_canon)]
 
 
 def get_client_site_packages():
