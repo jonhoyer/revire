@@ -44,3 +44,41 @@ python -m revit_rpc -c "result = doc.Title"
   python -m revit_rpc --target 2025 my_script.py
   python -m revit_rpc --target Hospital my_script.py
   ```
+
+## Remote Access via SSH Tunnel
+
+To run `revit-rpc` against a remote Windows Revit machine (over a LAN or VPN) without exposing port `9001` on the network, keep the server bound to `127.0.0.1` and tunnel over SSH:
+
+1. **One-time setup on the Revit machine** (PowerShell as Administrator):
+   ```powershell
+   Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+   Start-Service sshd
+   Set-Service -Name sshd -StartupType Automatic
+   ```
+   *(Note for Active Directory domain-joined machines when offline from the domain controller: if `ssh` resets immediately with `Connection reset ... port 22`, comment out the two `Match Group administrators` / `AuthorizedKeysFile __PROGRAMDATA__/...` lines at the bottom of `C:\ProgramData\ssh\sshd_config` and run `Restart-Service sshd`.)*
+
+2. **Open the tunnel from your client laptop** (leave this terminal open; add extra `-L` flags for additional Revit sessions):
+   ```bash
+   ssh -N -L 9001:127.0.0.1:9001 user@<revit-machine-ip>
+   ```
+
+3. **Run `revit-rpc` from another terminal on your laptop** with remote staging enabled (so local scripts, `--file` inputs, and dependencies are uploaded over HTTP instead of resolved as local paths):
+   ```powershell
+   $env:REVIT_RPC_REMOTE = "1"
+   python -m revit_rpc status
+   python -m revit_rpc "https://github.com/owner/repo"
+   ```
+   *(Or pass `--remote` on individual commands.)*
+
+### Shutting Down / Removing SSH on the Revit Machine
+
+To turn off the SSH server on the Revit machine (PowerShell as Administrator):
+
+```powershell
+# Stop sshd and prevent it from starting on reboot (keeps OpenSSH installed)
+Stop-Service sshd
+Set-Service -Name sshd -StartupType Disabled
+
+# Optional: completely uninstall OpenSSH Server (and its firewall rule)
+Remove-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+```
