@@ -226,3 +226,35 @@ def test_run_github_repo_url_in_revit_rpc(tmp_path, monkeypatch):
         res = run("https://github.com/owner/gh_pkg", cli_args=["--check", "walls"], install_deps=False)
         assert res == {"from_gh": True, "argv": ["--check", "walls"]}
 
+
+def test_remote_falls_back_to_venv_pypi_packages_when_no_pyproject(tmp_path, monkeypatch):
+    """Verify `--remote` scans `.venv` PyPI packages and stages them onto the remote server when no pyproject.toml/requirements.txt exists."""
+    monkeypatch.setenv("REVIT_RPC_CACHE_DIR", str(tmp_path / "remote_server_cache"))
+    monkeypatch.setenv("REVIT_WIRE_CACHE_DIR", str(tmp_path / "local_wire_cache"))
+
+    script_dir = tmp_path / "ad_hoc_scripts"
+    script_dir.mkdir()
+    script_file = script_dir / "export_data.py"
+    script_file.write_text(
+        "import fake_venv_pkg\nresult = fake_venv_pkg.GREETING\n",
+        encoding="utf-8",
+    )
+
+    def fake_wheelhouse_install(deps, target_dir, server_py_ver="3.11", server_platform="win_amd64", skip_unavailable=False):
+        assert skip_unavailable is True
+        assert deps == ["fake-venv-pkg"]
+        with open(f"{target_dir}/fake_venv_pkg.py", "w", encoding="utf-8") as fh:
+            fh.write("GREETING = 'hello-from-remote-venv-fallback'\n")
+
+    with patch("revit_rpc.deps.discover_venv_pypi_packages", return_value=["fake-venv-pkg"]), patch(
+        "revit_wire.packaging.run_wheelhouse_install", side_effect=fake_wheelhouse_install
+    ) as install_mock:
+        # 1. First --remote call builds wheelhouse zip, uploads to server cache, and imports cleanly
+        assert run(str(script_file), remote=True) == "hello-from-remote-venv-fallback"
+        assert install_mock.call_count == 1
+
+        # 2. Second --remote call hits the remote server's content-addressed dep_hash cache (0 rebuilds!)
+        assert run(str(script_file), remote=True) == "hello-from-remote-venv-fallback"
+        assert install_mock.call_count == 1
+
+

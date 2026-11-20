@@ -10,7 +10,9 @@ from revit_wire import (
     compute_deps_hash,
     compute_manifest_hash,
     compute_project_manifest,
+    discover_package_entry,
     discover_project_dependencies,
+    discover_venv_pypi_packages,
     ensure_cached_wheelhouse_zip,
     fetch_and_cache_github_repo,
     make_error_response,
@@ -211,5 +213,75 @@ def test_github_slashed_branch_name_resolution(tmp_path):
         assert resolved.entry_file.endswith("__main__.py")
         fetch_mock.assert_called_once()
         assert fetch_mock.call_args.kwargs["ref"] == "deadbeef1234"
+
+
+def test_discover_venv_pypi_packages_filters_local_and_internal_packages(tmp_path, monkeypatch):
+    site_dir = tmp_path / "site-packages"
+    site_dir.mkdir()
+
+    def write_dist(folder_name, pkg_name, version="1.0.0", direct_url=None):
+        dist = site_dir / f"{folder_name}-{version}.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {pkg_name}\nVersion: {version}\n",
+            encoding="utf-8",
+        )
+        if direct_url is not None:
+            import json
+            (dist / "direct_url.json").write_text(json.dumps(direct_url), encoding="utf-8")
+
+    write_dist("openpyxl", "openpyxl", "3.1.5")
+    write_dist("pillow", "Pillow", "12.3.0")
+    write_dist("pip", "pip", "25.1.1")
+    write_dist("setuptools", "setuptools", "80.0.0")
+    write_dist("revit_rpc", "revit-rpc", "0.2.0")
+    write_dist(
+        "revit_group_editor",
+        "revit_group_editor",
+        "0.1.0",
+        direct_url={"url": "file:///C:/local/revit_group_editor", "dir_info": {"editable": True}},
+    )
+
+    discovered = discover_venv_pypi_packages(site_dirs=[str(site_dir)])
+    assert discovered == ["openpyxl", "Pillow"]
+
+    # Outside a virtual environment (`sys.prefix == sys.base_prefix`), auto-discovery returns `[]`
+    monkeypatch.setattr("sys.prefix", "/usr")
+    monkeypatch.setattr("sys.base_prefix", "/usr")
+    assert discover_venv_pypi_packages() == []
+
+
+def test_run_wheelhouse_install_skip_unavailable_retries_without_sdist_only_pkg(tmp_path, capsys):
+    from types import SimpleNamespace
+    from revit_wire.packaging import run_wheelhouse_install
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if "sdist-only-tool" in cmd:
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="ERROR: No matching distribution found for sdist-only-tool\n",
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with patch("revit_wire.packaging.subprocess.run", side_effect=fake_run):
+        run_wheelhouse_install(
+            ["openpyxl", "sdist-only-tool", "pillow"],
+            str(tmp_path / "wheelhouse"),
+            server_py_ver="3.11",
+            server_platform="win_amd64",
+            skip_unavailable=True,
+        )
+
+    assert len(calls) == 2
+    assert "sdist-only-tool" in calls[0]
+    assert "sdist-only-tool" not in calls[1]
+    assert "openpyxl" in calls[1] and "pillow" in calls[1]
+    err = capsys.readouterr().err
+    assert "Skipping package 'sdist-only-tool'" in err
+
 
 

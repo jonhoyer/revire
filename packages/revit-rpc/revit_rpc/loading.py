@@ -22,6 +22,7 @@ import sysconfig
 from .utils import ensure_valid_std_streams
 
 _STARTUP_MODULES = globals().get("_STARTUP_MODULES") or frozenset(sys.modules)
+_REGISTERED_DLL_DIRS = globals().get("_REGISTERED_DLL_DIRS") or {}
 
 
 def _installed_dirs():
@@ -96,12 +97,16 @@ def register_paths(paths):
                 for root, dirs, _ in os.walk(norm_path):
                     for d in dirs:
                         if d.endswith(".libs"):
-                            try:
-                                os.add_dll_directory(os.path.join(root, d))
-                            except Exception:
-                                pass
-        if norm_path not in sys.path:
-            sys.path.insert(0, norm_path)
+                            dll_dir = os.path.join(root, d)
+                            dll_key = os.path.normcase(os.path.abspath(dll_dir))
+                            if dll_key not in _REGISTERED_DLL_DIRS:
+                                try:
+                                    _REGISTERED_DLL_DIRS[dll_key] = os.add_dll_directory(dll_dir)
+                                except Exception:
+                                    pass
+        while norm_path in sys.path:
+            sys.path.remove(norm_path)
+        sys.path.insert(0, norm_path)
 
 
 def _resolve_package_context(path):

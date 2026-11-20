@@ -28,6 +28,25 @@ PORT = _DEFAULT_PORT
 DEFAULT_DISCOVERY_COUNT = 5
 
 _autodetected_port_by_host = {}
+_runtime_info_by_url = {}
+_config_generation = 0
+
+
+def _normalize_client_host(host):
+    """Map server wildcard bind addresses (`0.0.0.0`, `::`) to loopback so local client connections succeed on Windows."""
+    h = str(host or "").strip()
+    if h == "0.0.0.0":
+        return "127.0.0.1"
+    if h in ("::", "[::]"):
+        return "::1"
+    return h
+
+
+def _format_http_base_url(host, port):
+    h = _normalize_client_host(host)
+    if ":" in h and not h.startswith("["):
+        return f"http://[{h}]:{int(port)}"
+    return f"http://{h}:{int(port)}"
 
 
 def get_config_path(project_local=False, cwd=None):
@@ -80,22 +99,28 @@ def save_config(data, project_local=False, merge=True, cwd=None):
                 current[k] = int(v)
             else:
                 current[k] = v
+    global _config_generation
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(current, fh, indent=2)
+    _config_generation += 1
     _autodetected_port_by_host.clear()
+    _runtime_info_by_url.clear()
     return current, path
 
 
 def reset_config(project_local=False, cwd=None):
     """Remove the persistent `config.json` file and restore default settings."""
+    global _config_generation
     path = get_config_path(project_local=project_local, cwd=cwd)
     if os.path.isfile(path):
         try:
             os.remove(path)
         except OSError:
             pass
+    _config_generation += 1
     _autodetected_port_by_host.clear()
+    _runtime_info_by_url.clear()
     return path
 
 
@@ -167,7 +192,7 @@ def _resolve_endpoint(host=None, port=None, url=None, token=None, target_instanc
 
     base_url = (explicit_url or "").strip().rstrip("/")
     if not base_url:
-        h = (
+        h = _normalize_client_host(
             host
             or in_proc_host
             or os.environ.get("REVIT_RPC_HOST")
@@ -186,17 +211,18 @@ def _resolve_endpoint(host=None, port=None, url=None, token=None, target_instanc
                 or PORT
             )
             p = int(raw_p)
-        base_url = f"http://{h}:{p}"
+        base_url = _format_http_base_url(h, p)
     return base_url, resolved_token
 
 
 def probe_instance(host, port, token=None, timeout=0.25):
     """Probe `GET http://<host>:<port>/info` and return the server metadata dict if active."""
+    norm_host = _normalize_client_host(host)
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
-        f"http://{host}:{int(port)}/info",
+        f"{_format_http_base_url(norm_host, port)}/info",
         headers=headers,
         method="GET",
     )
@@ -205,7 +231,7 @@ def probe_instance(host, port, token=None, timeout=0.25):
             data = json.loads(resp.read().decode("utf-8"))
             if isinstance(data, dict) and data.get("status") == "success":
                 info = dict(data)
-                info["host"] = host
+                info["host"] = norm_host
                 info["port"] = int(port)
                 return info
     except Exception:
@@ -223,7 +249,7 @@ def discover_instances(
     """Concurrently probe ports `start_port .. start_port + count - 1` on `host` over HTTP `/info`."""
     cfg = load_config()
     in_proc_host = HOST if HOST != _DEFAULT_HOST else None
-    target_host = (
+    target_host = _normalize_client_host(
         host
         or in_proc_host
         or os.environ.get("REVIT_RPC_HOST")
@@ -250,12 +276,15 @@ def discover_instances(
 def resolve_target_instance(
     target_instance,
     host=None,
-    start_port=_DEFAULT_PORT,
+    start_port=None,
     count=10,
     token=None,
 ):
     """Resolve a `--target <port|version|document_substring>` query to an active port on `host`."""
     query = str(target_instance).strip()
+    if start_port is None:
+        cfg = load_config()
+        start_port = int(os.environ.get("REVIT_RPC_PORT") or cfg.get("port") or _DEFAULT_PORT)
     instances = discover_instances(
         host=host,
         start_port=start_port,
@@ -388,6 +417,7 @@ def _post(
         parsed = urllib.parse.urlparse(base_url)
         target_host = parsed.hostname or _DEFAULT_HOST
         base_port = parsed.port or _DEFAULT_PORT
+        _runtime_info_by_url.pop(base_url, None)
         _autodetected_port_by_host.pop(target_host, None)
         scan_start = min(base_port, _DEFAULT_PORT) if base_port - _DEFAULT_PORT < DEFAULT_DISCOVERY_COUNT and base_port >= _DEFAULT_PORT else base_port
         instances = discover_instances(
@@ -528,6 +558,7 @@ def stage_remote_target(
     port=None,
     url=None,
     token=None,
+    skip_unavailable=False,
 ):
     """
     Stage project source files, third-party wheelhouse dependencies, and extra input files
@@ -561,11 +592,19 @@ def stage_remote_target(
         server_py_ver, server_platform = server_runtime_info or ("3.11", "win_amd64")
         dep_hash = compute_deps_hash(norm_deps, server_py_ver, server_platform)
         if force:
+            if skip_unavailable:
+                print(
+                    f"Staging {len(norm_deps)} .venv package(s) for remote Revit Python {server_py_ver} ({server_platform})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            extra_zip_kw = {"skip_unavailable": True} if skip_unavailable else {}
             _, zip_bytes, _ = ensure_cached_wheelhouse_zip(
                 norm_deps,
                 server_py_ver=server_py_ver,
                 server_platform=server_platform,
                 force=True,
+                **extra_zip_kw,
             )
             deps_zip_b64 = base64.b64encode(zip_bytes).decode("ascii")
 
@@ -608,11 +647,19 @@ def stage_remote_target(
         retry_deps_b64 = None
         if resp.get("need_deps") and norm_deps:
             server_py_ver, server_platform = server_runtime_info or ("3.11", "win_amd64")
+            if skip_unavailable:
+                print(
+                    f"Staging {len(norm_deps)} .venv package(s) for remote Revit Python {server_py_ver} ({server_platform})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            extra_zip_kw = {"skip_unavailable": True} if skip_unavailable else {}
             _, zip_bytes, _ = ensure_cached_wheelhouse_zip(
                 norm_deps,
                 server_py_ver=server_py_ver,
                 server_platform=server_platform,
                 force=force,
+                **extra_zip_kw,
             )
             retry_deps_b64 = base64.b64encode(zip_bytes).decode("ascii")
 
@@ -711,9 +758,51 @@ def exec_code(
     returning the `result` global if the code defined one.
     """
     __tracebackhide__ = True
+    from .deps import get_server_runtime_info, stage_venv_dependencies
+
+    if target_instance is not None and port is None and url is None:
+        in_proc_host = HOST if HOST != _DEFAULT_HOST else None
+        cfg = load_config()
+        target_host = (
+            host
+            or in_proc_host
+            or os.environ.get("REVIT_RPC_HOST")
+            or cfg.get("host")
+            or HOST
+        )
+        resolved_token = (
+            token
+            if token is not None
+            else (os.environ.get("REVIT_RPC_TOKEN") or cfg.get("token"))
+        )
+        port = resolve_target_instance(
+            target_instance,
+            host=target_host,
+            token=resolved_token,
+        )
+        target_instance = None
+
+    payload = {"code": code}
+    if not _is_remote_endpoint(host=host, port=port, url=url):
+        local_ver, _ = get_local_runtime_info()
+        server_ver, server_platform = get_server_runtime_info(
+            host=host, port=port, url=url, token=token
+        )
+        paths = []
+        if server_ver == local_ver:
+            for p in get_client_site_packages():
+                if p not in paths:
+                    paths.append(p)
+        else:
+            venv_site_packages = stage_venv_dependencies(server_ver, server_platform)
+            if venv_site_packages:
+                paths.append(venv_site_packages)
+        if paths:
+            payload["paths"] = paths
+
     return _post(
         "/exec",
-        {"code": code},
+        payload,
         host=host,
         port=port,
         url=url,
@@ -738,13 +827,19 @@ def run(
     remote=None,
     github_token=None,
     target_instance=None,
+    dependencies=None,
 ):
     """
     Resolve and execute a `.py` script, package directory (`__main__.py`), GitHub repository URL,
     or installed CLI module (`is_module=True`, e.g. `pytest`) inside Revit in a single `/call` request.
     """
     __tracebackhide__ = True
-    from .deps import ensure_dependencies, get_server_runtime_info
+    from .deps import (
+        discover_venv_pypi_packages,
+        ensure_dependencies,
+        get_server_runtime_info,
+        stage_venv_dependencies,
+    )
 
     if target_instance is not None and port is None and url is None:
         in_proc_host = HOST if HOST != _DEFAULT_HOST else None
@@ -778,27 +873,32 @@ def run(
     extra_files_map = _normalize_extra_files(extra_files)
     is_remote = _is_remote_endpoint(host=host, port=port, url=url, remote=remote)
     local_ver, _ = get_local_runtime_info()
-    server_runtime_info = None
-    extra_deps = []
+    server_runtime_info = get_server_runtime_info(
+        host=host, port=port, url=url, token=token
+    )
+    server_ver, server_platform = server_runtime_info
+    explicit_deps = normalize_dependency_list(dependencies)
+    extra_deps = list(explicit_deps)
 
     if resolved.module_name and install_deps:
-        server_runtime_info = get_server_runtime_info(
-            host=host, port=port, url=url, token=token
-        )
-        server_ver, _ = server_runtime_info
         # Always stage the CLI tool distribution when remote OR when Python minor versions differ
         if is_remote or server_ver != local_ver:
-            extra_deps.append(find_client_distribution_spec(resolved.module_name))
+            mod_spec = find_client_distribution_spec(resolved.module_name)
+            if mod_spec and mod_spec not in extra_deps:
+                extra_deps.append(mod_spec)
+
+    declared_deps = normalize_dependency_list(list(resolved.dependencies) + extra_deps)
 
     if is_remote:
-        if server_runtime_info is None and (install_deps and (resolved.dependencies or extra_deps)):
-            server_runtime_info = get_server_runtime_info(
-                host=host, port=port, url=url, token=token
-            )
-        all_deps = list(resolved.dependencies) if install_deps else []
-        for ed in extra_deps:
-            if ed and ed not in all_deps:
-                all_deps.append(ed)
+        skip_unavailable = False
+        if install_deps:
+            if declared_deps:
+                all_deps = declared_deps
+            else:
+                all_deps = discover_venv_pypi_packages()
+                skip_unavailable = True
+        else:
+            all_deps = []
 
         stage_root = resolved.project_root or (
             os.path.dirname(resolved.entry_file) if resolved.entry_file else None
@@ -813,6 +913,7 @@ def run(
             port=port,
             url=url,
             token=token,
+            skip_unavailable=skip_unavailable,
         )
 
         paths = []
@@ -847,28 +948,32 @@ def run(
 
     # Local execution path (client and Revit share the local filesystem)
     paths = []
-    if install_deps and resolved.project_root:
-        site_packages = ensure_dependencies(
-            resolved.project_root,
-            host=host,
-            port=port,
-            url=url,
-            token=token,
-            force=force_deps,
-            extra_dependencies=extra_deps or None,
-            server_runtime_info=server_runtime_info,
-        )
-        if site_packages:
-            paths.append(site_packages)
+    if install_deps:
+        if declared_deps and resolved.project_root:
+            site_packages = ensure_dependencies(
+                resolved.project_root,
+                host=host,
+                port=port,
+                url=url,
+                token=token,
+                force=force_deps,
+                extra_dependencies=extra_deps or None,
+                server_runtime_info=server_runtime_info,
+            )
+            if site_packages:
+                paths.append(site_packages)
+        elif not declared_deps and server_ver != local_ver:
+            venv_site_packages = stage_venv_dependencies(
+                server_ver,
+                server_platform,
+                force=force_deps,
+            )
+            if venv_site_packages:
+                paths.append(venv_site_packages)
 
     for p in resolved.sys_paths:
         if p not in paths:
             paths.append(p)
-
-    if server_runtime_info is None:
-        server_ver = local_ver
-    else:
-        server_ver, _ = server_runtime_info
 
     if server_ver == local_ver:
         for p in get_client_site_packages():

@@ -154,10 +154,20 @@ def _run_omniscript_file(script_path):
         Runtime.PythonDLL = environment.PythonDll;
         RuntimeData.FormatterType = typeof(NoopFormatter);
 
-        Environment.SetEnvironmentVariable("PYTHONHOME", environment.PythonHome);
-        Environment.SetEnvironmentVariable("PYTHONPATH", null);
+        var prevPythonHome = Environment.GetEnvironmentVariable("PYTHONHOME");
+        var prevPythonPath = Environment.GetEnvironmentVariable("PYTHONPATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("PYTHONHOME", environment.PythonHome);
+            Environment.SetEnvironmentVariable("PYTHONPATH", null);
 
-        PythonEngine.Initialize();
+            PythonEngine.Initialize();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PYTHONHOME", prevPythonHome);
+            Environment.SetEnvironmentVariable("PYTHONPATH", prevPythonPath);
+        }
         _threadPointer = PythonEngine.BeginAllowThreads();
         _isInitialized = true;
 

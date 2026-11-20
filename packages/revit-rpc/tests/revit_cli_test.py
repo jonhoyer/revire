@@ -114,3 +114,19 @@ def test_revit_cli_named_module_pytest_forwards_args_and_exit_code():
         revit.main()
     assert excinfo.value.code == 1
 
+
+def test_revit_cli_deps_flag(tmp_path):
+    """Verify `-d / --deps` forwards explicit dependencies to `run`."""
+    script = tmp_path / "run_me.py"
+    script.write_text("result = 1\n", encoding="utf-8")
+
+    with patch(
+        "sys.argv",
+        ["revit", "-d", "openpyxl,pillow", "--deps=pypdfium2", str(script)],
+    ), patch("sys.stdin.isatty", return_value=True), patch(
+        "revit_rpc.cli.run", return_value=1
+    ) as mock_run, patch("sys.stdout", new_callable=StringIO):
+        revit.main()
+        assert mock_run.call_args.kwargs["dependencies"] == ["openpyxl,pillow", "pypdfium2"]
+
+
