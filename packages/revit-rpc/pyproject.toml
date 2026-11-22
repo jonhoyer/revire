@@ -1,24 +1,56 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "revit-rpc"
-version = "0.2.0"
+version = "1.0.0"
 description = "Live HTTP RPC bridge, CLI, and remote staging runner for executing Python scripts, packages, and GitHub repositories inside Autodesk Revit."
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "Lucas Hoyer" }
+    { name = "Jonas Hoyer" },
+]
+keywords = [
+    "revit",
+    "revit-api",
+    "autodesk",
+    "pyrevit",
+    "bim",
+    "aec",
+    "rpc",
+    "cad",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "revit-wire>=0.1.0",
+    "revit-wire>=1.0.0,<2.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/fireschnupfen/revire"
+Repository = "https://github.com/fireschnupfen/revire"
+Documentation = "https://github.com/fireschnupfen/revire/tree/HEAD/packages/revit-rpc"
+Issues = "https://github.com/fireschnupfen/revire/issues"
 
 [project.optional-dependencies]
 da = [
-    "revit-da-runner>=0.1.0",
+    "revit-da-runner>=1.0.0,<2.0.0",
 ]
 dev = [
     "pytest>=7.0",
@@ -30,4 +62,3 @@ revit-rpc = "revit_rpc.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["revit_rpc*"]
-

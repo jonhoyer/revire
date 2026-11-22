@@ -1,18 +1,49 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "revit-wire"
-version = "0.1.0"
+version = "1.0.0"
 description = "Shared runtime contract, target/GitHub resolution, content-addressed manifest hashing, and ABI wheelhouse builder for revit-rpc and revit-da-runner."
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "Lucas Hoyer" }
+    { name = "Jonas Hoyer" },
+]
+keywords = [
+    "revit",
+    "revit-api",
+    "autodesk",
+    "aps",
+    "design-automation",
+    "bim",
+    "aec",
+    "rpc",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/fireschnupfen/revire"
+Repository = "https://github.com/fireschnupfen/revire"
+Documentation = "https://github.com/fireschnupfen/revire/blob/HEAD/SPEC.md"
+Issues = "https://github.com/fireschnupfen/revire/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -22,4 +53,3 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["revit_wire*"]
-

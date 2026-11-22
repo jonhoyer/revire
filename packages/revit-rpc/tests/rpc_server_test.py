@@ -107,3 +107,96 @@ def test_revit_execution_handler_sanitizes_and_restores_pythonhome_and_pythonpat
     assert os.environ.get("PYTHONPATH") == bogus_path
 
 
+def test_rpc_server_blocks_browser_csrf_text_plain_and_dns_rebinding(monkeypatch, tmp_path):
+    """Verify loopback server blocks browser Origin/Sec-Fetch-Site CSRF, text/plain POSTs, and DNS rebinding."""
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from revit_rpc import safeguard, server as server_mod
+
+    monkeypatch.setenv("REVIT_RPC_CONFIG_PATH", str(tmp_path / "no_cfg.json"))
+    httpd, _, port = server_mod._bind_http_server("127.0.0.1", 19450, auto_increment=True)
+    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+
+    def raw_post(headers, body=b'{"code": "1 + 1"}'):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/exec",
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", errors="replace")
+
+    try:
+        # 1. Legitimate non-browser JSON POST succeeds
+        status, data = raw_post({"Content-Type": "application/json"})
+        assert status == 200
+        assert data["result"] == 2
+
+        # 2. Browser simple-request CSRF with Content-Type: text/plain is rejected (415)
+        status_tp, _ = raw_post({"Content-Type": "text/plain"})
+        assert status_tp == 415
+
+        # 3. Cross-origin browser POST (Origin or Sec-Fetch-Site: cross-site) is rejected (403)
+        status_orig, _ = raw_post({"Content-Type": "application/json", "Origin": "https://evil.example"})
+        assert status_orig == 403
+        status_sfs, _ = raw_post({"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"})
+        assert status_sfs == 403
+
+        # 4. DNS-rebinding non-loopback Host header on loopback server is rejected (403)
+        status_dns, _ = raw_post({"Content-Type": "application/json", "Host": "evil.rebind.example:9001"})
+        assert status_dns == 403
+
+        # 5. Loopback Host variants (localhost) succeed
+        status_lh, data_lh = raw_post({"Content-Type": "application/json", "Host": f"localhost:{port}"})
+        assert status_lh == 200
+        assert data_lh["result"] == 2
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # Verify safeguard accepts static bools as well as callables
+    safeguard.set_checker(False)
+    assert safeguard.is_enabled() is False
+    safeguard.set_checker(True)
+    assert safeguard.is_enabled() is True
+    safeguard.set_checker(lambda: False)
+    assert safeguard.is_enabled() is False
+    safeguard.set_checker(None)
+    assert safeguard.is_enabled() is True
+
+
+def test_live_document_metadata_updates_on_ui_state_change(monkeypatch):
+    """Verify `_on_ui_state_changed` updates `_host_metadata['document']` when documents open, switch, or close."""
+    from types import SimpleNamespace
+    from revit_rpc import server as server_mod
+
+    monkeypatch.setattr(server_mod, "REVIT_API_AVAILABLE", True)
+    fake_docs = SimpleNamespace(Size=1)
+    fake_doc = SimpleNamespace(Title="Tower_A.rvt", IsValidObject=True)
+    fake_uiapp = SimpleNamespace(
+        Application=SimpleNamespace(VersionNumber="2026", Documents=fake_docs),
+        ActiveUIDocument=SimpleNamespace(Document=fake_doc),
+    )
+    monkeypatch.setattr(server_mod, "_bound_uiapp", fake_uiapp)
+
+    server_mod._on_ui_state_changed()
+    assert server_mod._host_metadata["version"] == "2026"
+    assert server_mod._host_metadata["document"] == "Tower_A.rvt"
+
+    fake_doc.Title = "Hospital_B.rvt"
+    server_mod._on_ui_state_changed()
+    assert server_mod._host_metadata["document"] == "Hospital_B.rvt"
+
+    fake_docs.Size = 0
+    server_mod._on_ui_state_changed()
+    assert server_mod._host_metadata["document"] is None
+
+
+

@@ -6,10 +6,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  publish:
+  build-and-test:
     runs-on: windows-latest
-    permissions:
-      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -18,25 +16,86 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Set up Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Verify release tag matches package versions
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python -c "
+          import os, tomllib
+          tag = os.environ['RELEASE_TAG'].lstrip('v')
+          for pkg in ('revit-wire', 'revit-rpc', 'revit-da-runner'):
+              with open(f'packages/{pkg}/pyproject.toml', 'rb') as f:
+                  ver = tomllib.load(f)['project']['version']
+              assert ver == tag, f'{pkg} version {ver!r} does not match release tag {tag!r}'
+          print(f'All package versions match release tag {tag}.')
+          "
 
       - name: Build OmniScript AppBundle into revit-da-runner package data
         shell: pwsh
         run: ./packages/revit-da-runner/dotnet/OmniScript/build-bundle.ps1
 
-      - name: Build distributions for revit-wire, revit-rpc, and revit-da-runner
+      - name: Run unit & conformance test suites
         run: |
-          python -m pip install --upgrade pip build twine
-          python -m build packages/revit-wire --outdir dist
-          python -m build packages/revit-rpc --outdir dist
-          python -m build packages/revit-da-runner --outdir dist
+          python -m pip install --upgrade pip pytest build twine
+          python -m pip install -e packages/revit-wire -e packages/revit-rpc -e packages/revit-da-runner
+          python -m pytest
 
-      - name: Publish to PyPI
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-        run: python -m twine upload dist/*
+      - name: Build and validate distributions for revit-wire, revit-rpc, and revit-da-runner
+        shell: pwsh
+        run: |
+          python -m build packages/revit-wire --outdir dist/revit-wire
+          python -m build packages/revit-rpc --outdir dist/revit-rpc
+          python -m build packages/revit-da-runner --outdir dist/revit-da-runner
+          python -m twine check --strict dist/revit-wire/* dist/revit-rpc/* dist/revit-da-runner/*
+          python -c "
+          import glob, zipfile
+          whls = glob.glob('dist/revit-da-runner/revit_da_runner-*.whl')
+          assert len(whls) == 1, whls
+          with zipfile.ZipFile(whls[0]) as z:
+              bundle = [n for n in z.namelist() if n.endswith('data/OmniScript.bundle.zip')]
+              assert len(bundle) == 1 and z.getinfo(bundle[0]).file_size > 5_000_000
+          "
 
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-distributions
+          path: dist/
+
+  publish-pypi:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-distributions
+          path: dist/
+
+      - name: Publish revit-wire to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/revit-wire/
+          skip-existing: true
+
+      - name: Publish revit-rpc to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/revit-rpc/
+          skip-existing: true
+
+      - name: Publish revit-da-runner to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/revit-da-runner/
+          skip-existing: true

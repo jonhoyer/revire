@@ -514,6 +514,34 @@ def _resolve_github_ref_and_sha(owner, repo, ref, subpath, is_blob=False, github
     return ref, subpath, None
 
 
+def safe_extract_zip(zf, dest_dir, strip_prefix=""):
+    """Safely extract a `zipfile.ZipFile` into `dest_dir`, blocking Zip-Slip path traversal."""
+    base_dir = os.path.abspath(dest_dir)
+    os.makedirs(base_dir, exist_ok=True)
+    for member in zf.infolist():
+        rel_name = member.filename
+        if strip_prefix and rel_name.startswith(strip_prefix):
+            rel_name = rel_name[len(strip_prefix) :]
+        if not rel_name:
+            continue
+        norm_rel = rel_name.replace("\\", "/")
+        if norm_rel.startswith("/") or re.match(r"^[A-Za-z]:", norm_rel):
+            raise ValueError(f"Unsafe absolute path in zip archive: '{member.filename}'")
+        dest_path = os.path.abspath(os.path.join(base_dir, norm_rel.replace("/", os.sep)))
+        try:
+            common = os.path.commonpath([base_dir, dest_path])
+        except ValueError as exc:
+            raise ValueError(f"Unsafe path in zip archive: '{member.filename}'") from exc
+        if os.path.normcase(common) != os.path.normcase(base_dir):
+            raise ValueError(f"Unsafe path traversal in zip archive: '{member.filename}'")
+        if member.is_dir() or norm_rel.endswith("/"):
+            os.makedirs(dest_path, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            with zf.open(member) as src, open(dest_path, "wb") as dst:
+                dst.write(src.read())
+
+
 def fetch_and_cache_github_repo(url, github_token=None, force=False, cache_root=None):
     """
     Download and extract a GitHub repository into `<cache_root>/github/<owner>-<repo>-<sha>/`,
@@ -552,19 +580,7 @@ def fetch_and_cache_github_repo(url, github_token=None, force=False, cache_root=
             with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
                 namelist = zf.namelist()
                 top_prefix = namelist[0].split("/")[0] + "/" if (namelist and "/" in namelist[0]) else ""
-                for member in zf.infolist():
-                    rel_name = member.filename
-                    if top_prefix and rel_name.startswith(top_prefix):
-                        rel_name = rel_name[len(top_prefix) :]
-                    if not rel_name:
-                        continue
-                    dest_path = os.path.join(repo_cache_dir, rel_name.replace("/", os.sep))
-                    if member.is_dir() or rel_name.endswith("/"):
-                        os.makedirs(dest_path, exist_ok=True)
-                    else:
-                        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                        with zf.open(member) as src, open(dest_path, "wb") as dst:
-                            dst.write(src.read())
+                safe_extract_zip(zf, repo_cache_dir, strip_prefix=top_prefix)
             with open(marker_file, "w", encoding="utf-8") as mf:
                 mf.write(commit_sha or "ok")
 
@@ -758,11 +774,38 @@ def zip_project_directory(directory, arc_prefix=""):
     return buf.getvalue()
 
 
+def _find_local_sibling_modules(source, entry_dir, entry_file):
+    """Return paths of any local `.py` files in `entry_dir` directly imported by `source`."""
+    import ast
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    cand_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                cand_names.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                cand_names.add(node.module.split(".", 1)[0])
+
+    siblings = []
+    abs_entry = os.path.abspath(entry_file)
+    for mod_name in sorted(cand_names):
+        py_cand = os.path.abspath(os.path.join(entry_dir, f"{mod_name}.py"))
+        if py_cand != abs_entry and os.path.isfile(py_cand):
+            siblings.append(py_cand)
+    return siblings
+
+
 def build_repo_bootstrapper(zip_bytes, entry_point_rel, cli_args=None):
     """
     Generate a standalone Python bootstrapper containing the base64-encoded project zip archive.
     Inside Design Automation (or headless execution), the bootstrapper:
-      1. Unpacks the archive into `./_repo`
+      1. Unpacks the archive into `./_repo` (with Zip-Slip path containment verification)
       2. Sets up `sys.path` (`_repo/`, `_repo/src/`, and package parent root)
       3. Extracts and registers `./dependencies.zip` if present
       4. Populates `sys.argv = [entry_path, *cli_args]`
@@ -783,6 +826,23 @@ import zipfile
 _REPO_ZIP_B64 = b"{b64_str}"
 _CLI_ARGS = {argv_tail!r}
 
+def _safe_unpack(zf, dest_root):
+    base = os.path.abspath(dest_root)
+    os.makedirs(base, exist_ok=True)
+    for member in zf.infolist():
+        norm_rel = member.filename.replace("\\\\", "/")
+        if not norm_rel or norm_rel.startswith("/"):
+            continue
+        target_path = os.path.abspath(os.path.join(base, norm_rel.replace("/", os.sep)))
+        if os.path.normcase(os.path.commonpath([base, target_path])) != os.path.normcase(base):
+            raise ValueError(f"Unsafe path in archive: {{member.filename!r}}")
+        if member.is_dir() or norm_rel.endswith("/"):
+            os.makedirs(target_path, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            with zf.open(member) as src, open(target_path, "wb") as dst:
+                dst.write(src.read())
+
 def _bootstrap_and_run():
     working_dir = os.getcwd()
     repo_dir = os.path.join(working_dir, "_repo")
@@ -791,26 +851,15 @@ def _bootstrap_and_run():
     # 1. Unpack repository archive into _repo/
     zip_bytes = base64.b64decode(_REPO_ZIP_B64)
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
-        for member in z.infolist():
-            rel_name = member.filename
-            if not rel_name:
-                continue
-            target_path = os.path.join(repo_dir, rel_name.replace("/", os.sep))
-            if member.is_dir() or rel_name.endswith("/"):
-                os.makedirs(target_path, exist_ok=True)
-            else:
-                os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                with z.open(member) as src, open(target_path, "wb") as dst:
-                    dst.write(src.read())
+        _safe_unpack(z, repo_dir)
 
     # 2. Unpack and register external dependencies if dependencies.zip is present
     deps_dir = os.path.join(working_dir, "_deps")
     deps_zip = os.path.join(working_dir, "dependencies.zip")
     if os.path.isfile(deps_zip) and not os.path.isdir(deps_dir):
         try:
-            os.makedirs(deps_dir, exist_ok=True)
             with zipfile.ZipFile(deps_zip, "r") as dz:
-                dz.extractall(deps_dir)
+                _safe_unpack(dz, deps_dir)
         except Exception as _e:
             print(f"Warning: Failed to extract dependencies.zip: {{_e}}", file=sys.stderr)
 
@@ -907,7 +956,8 @@ def resolve_da_script(script_input, cli_args=None, github_token=None, force_cach
             cache_root=cache_root,
         )
         # If it is a standalone single .py file with no package __init__.py and not a directory target:
-        pkg_init = os.path.join(os.path.dirname(resolved.entry_file), "__init__.py")
+        entry_dir = os.path.dirname(resolved.entry_file)
+        pkg_init = os.path.join(entry_dir, "__init__.py")
         if (
             not is_github_url(s)
             and os.path.isfile(s)
@@ -915,10 +965,38 @@ def resolve_da_script(script_input, cli_args=None, github_token=None, force_cach
         ):
             with open(resolved.entry_file, "r", encoding="utf-8") as fh:
                 source = fh.read()
-            if cli_args:
-                header = f"import sys as _sys; _sys.argv = [{os.path.basename(resolved.entry_file)!r}] + {list(cli_args)!r}\n"
-                source = header + source
-            return source.encode("utf-8"), resolved.dependencies
+            sibling_files = _find_local_sibling_modules(source, entry_dir, resolved.entry_file)
+            if not cli_args and not sibling_files:
+                return source.encode("utf-8"), resolved.dependencies
+
+            bundled = [resolved.entry_file]
+            queue_files = list(sibling_files)
+            seen = {os.path.normcase(resolved.entry_file)}
+            while queue_files:
+                sib = queue_files.pop(0)
+                norm_sib = os.path.normcase(sib)
+                if norm_sib in seen:
+                    continue
+                seen.add(norm_sib)
+                bundled.append(sib)
+                with open(sib, "r", encoding="utf-8", errors="replace") as sfh:
+                    sib_src = sfh.read()
+                for nested in _find_local_sibling_modules(sib_src, entry_dir, sib):
+                    if os.path.normcase(nested) not in seen:
+                        queue_files.append(nested)
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for fpath in bundled:
+                    zf.write(fpath, arcname=os.path.basename(fpath))
+            return (
+                build_repo_bootstrapper(
+                    buf.getvalue(),
+                    os.path.basename(resolved.entry_file),
+                    cli_args=cli_args,
+                ),
+                resolved.dependencies,
+            )
 
         # Otherwise package the directory preserving package folder names when `__init__.py` exists
         pack_root = resolved.project_root or os.path.dirname(resolved.entry_file)
@@ -944,7 +1022,10 @@ def resolve_da_script(script_input, cli_args=None, github_token=None, force_cach
     # Inline Python code string
     code_str = script_input
     if cli_args:
-        code_str = f"import sys as _sys; _sys.argv = ['<inline>'] + {list(cli_args)!r}\n" + code_str
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("inline_script.py", code_str)
+        return build_repo_bootstrapper(buf.getvalue(), "inline_script.py", cli_args=cli_args), []
     return code_str.encode("utf-8"), []
 
 

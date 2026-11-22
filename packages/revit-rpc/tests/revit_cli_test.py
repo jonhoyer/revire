@@ -130,3 +130,13 @@ def test_revit_cli_deps_flag(tmp_path):
         assert mock_run.call_args.kwargs["dependencies"] == ["openpyxl,pillow", "pypdfium2"]
 
 
+def test_revit_cli_version_flag():
+    from revit_rpc import __version__
+
+    with patch("sys.stdout", new_callable=StringIO) as mock_stdout, pytest.raises(SystemExit) as excinfo:
+        revit.main(["--version"])
+    assert excinfo.value.code == 0
+    assert mock_stdout.getvalue().strip() == f"revit-rpc {__version__}"
+
+
+

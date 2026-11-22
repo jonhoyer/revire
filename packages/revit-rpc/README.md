@@ -2,9 +2,33 @@
 
 Live HTTP RPC client, server, and CLI for executing plain Python scripts, multi-file packages (`__main__.py`), GitHub repositories, and `pytest` suites directly inside a running Autodesk Revit session (locally, over LAN/VPN/Tailscale, or via SSH port forwarding).
 
-Part of the **[`revire`](../../README.md)** monorepo and compliant with the shared **[`SPEC.md`](../../SPEC.md)** runtime contract.
+Part of the **[`revire`](https://github.com/fireschnupfen/revire)** monorepo and compliant with the shared **[`SPEC.md`](https://github.com/fireschnupfen/revire/blob/HEAD/SPEC.md)** runtime contract.
 
-## Usage
+## Installation & Starting the Server Inside Revit
+
+Install the client/CLI in your Python environment:
+
+```bash
+pip install revit-rpc
+```
+
+To start the background RPC listener (`127.0.0.1:9001`) inside Autodesk Revit, choose either option:
+
+1. **Option 1 — Via [pyRevit](https://github.com/pyrevitlabs/pyRevit) (`startup.py`):**
+   Install `revit-rpc` into pyRevit's CPython environment (or append its location to `sys.path`) and add a `startup.py` script at the root of your pyRevit `.extension` folder:
+   ```python
+   # MyTools.extension/startup.py
+   from revit_rpc import start_background_server
+
+   # safeguard_checker=False assimilates committed Transactions into one Undo step.
+   # Pass True (the default) or a zero-arg callable for read-only rollback mode.
+   start_background_server(__revit__, safeguard_checker=False)
+   ```
+
+2. **Option 2 — Via [RevitPythonServer](https://github.com/fireschnupfen/RevitPythonServer):**
+   Install the standalone native **[RevitPythonServer](https://github.com/fireschnupfen/RevitPythonServer)** Revit add-in, which bundles an embedded CPython runtime + `revit-rpc` with a Revit ribbon UI and an interactive Transaction Safeguard toggle (no pyRevit required).
+
+## CLI Usage
 
 ```bash
 # Run a local script or package directory with CLI arguments (forwarded to sys.argv)

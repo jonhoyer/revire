@@ -24,14 +24,16 @@ _checker_fn = None
 
 
 def set_checker(checker_fn):
-    """Set the host callback used to check if the safeguard is enabled."""
+    """Set the host callback (or static bool) used to check if the safeguard is enabled."""
     global _checker_fn
     _checker_fn = checker_fn
 
 
 def is_enabled():
-    """Read the safeguard state from the host callback. Fails closed (True)."""
-    if _checker_fn is not None:
+    """Read the safeguard state from the host callback or bool. Fails closed (True)."""
+    if isinstance(_checker_fn, bool):
+        return _checker_fn
+    if callable(_checker_fn):
         try:
             return bool(_checker_fn())
         except Exception:

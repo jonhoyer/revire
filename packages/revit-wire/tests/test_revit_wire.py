@@ -284,4 +284,18 @@ def test_run_wheelhouse_install_skip_unavailable_retries_without_sdist_only_pkg(
     assert "Skipping package 'sdist-only-tool'" in err
 
 
+def test_safe_extract_zip_blocks_zip_slip_traversal(tmp_path):
+    from revit_wire import safe_extract_zip
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("../../escaped.py", "Evil = True\n")
+
+    with zipfile.ZipFile(io.BytesIO(buf.getvalue()), "r") as zf:
+        with pytest.raises(ValueError, match="Unsafe path"):
+            safe_extract_zip(zf, str(tmp_path / "target"))
+    assert not (tmp_path.parent / "escaped.py").exists()
+
+
+
 

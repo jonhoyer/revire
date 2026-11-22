@@ -62,9 +62,22 @@ def _run_omniscript_file(script_path):
     if os.path.isfile(deps_zip) and not os.path.isdir(deps_dir):
         try:
             import zipfile
-            os.makedirs(deps_dir, exist_ok=True)
+            base_deps = os.path.abspath(deps_dir)
+            os.makedirs(base_deps, exist_ok=True)
             with zipfile.ZipFile(deps_zip, 'r') as dz:
-                dz.extractall(deps_dir)
+                for member in dz.infolist():
+                    norm_rel = member.filename.replace('\\', '/')
+                    if not norm_rel or norm_rel.startswith('/'):
+                        continue
+                    dest = os.path.abspath(os.path.join(base_deps, norm_rel.replace('/', os.sep)))
+                    if os.path.normcase(os.path.commonpath([base_deps, dest])) != os.path.normcase(base_deps):
+                        continue
+                    if member.is_dir() or norm_rel.endswith('/'):
+                        os.makedirs(dest, exist_ok=True)
+                    else:
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        with dz.open(member) as src, open(dest, 'wb') as dst:
+                            dst.write(src.read())
         except Exception:
             pass
 
@@ -88,7 +101,9 @@ def _run_omniscript_file(script_path):
     stdout_capture = io.StringIO()
     stderr_capture = io.StringIO()
     old_stdout, old_stderr = sys.stdout, sys.stderr
+    old_argv = sys.argv[:]
     sys.stdout, sys.stderr = stdout_capture, stderr_capture
+    sys.argv = [script_path]
 
     payload = {
         'status': 'success',
@@ -131,6 +146,7 @@ def _run_omniscript_file(script_path):
         payload['error_type'] = exc_type.__name__ if exc_type else 'Exception'
         payload['traceback'] = ''.join(formatted_lines)
     finally:
+        sys.argv = old_argv
         sys.stdout, sys.stderr = old_stdout, old_stderr
         payload['stdout'] = stdout_capture.getvalue()
         payload['stderr'] = stderr_capture.getvalue()

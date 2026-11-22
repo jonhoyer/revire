@@ -9,6 +9,7 @@ import uuid
 
 from revit_wire import RemoteRevitError, normalize_dependency_list, resolve_da_script
 
+from . import __version__
 from .acc import (
     is_cloud_model_input,
     resolve_acc_storage_urn,
@@ -369,6 +370,12 @@ def cli_main(argv=None):
   revit-da-runner --sync-token
   revit-da-runner --cancel <workitem_id>""",
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     parser.add_argument("-s", "--script", help="Path to local .py file/folder, GitHub URL, or inline Python code.")
     parser.add_argument("-m", "--model", help="Target ACC Cloud Model URL, OSS URN, or local .rvt file path.")
     parser.add_argument(
@@ -471,18 +478,22 @@ def cli_main(argv=None):
 
     download_flag = (not args.sync_with_central) if args.download_result is None else args.download_result
 
-    res = main(
-        script=args.script,
-        model=args.model,
-        extra_files=parsed_extra,
-        dependencies=args.dependencies,
-        sync_with_central=args.sync_with_central,
-        download_result=download_flag,
-        output_path=args.output,
-        update_bundle=args.update_bundle,
-        cli_args=script_cli_args or None,
-        force_cache=args.force_cache,
-    )
+    try:
+        res = main(
+            script=args.script,
+            model=args.model,
+            extra_files=parsed_extra,
+            dependencies=args.dependencies,
+            sync_with_central=args.sync_with_central,
+            download_result=download_flag,
+            output_path=args.output,
+            update_bundle=args.update_bundle,
+            cli_args=script_cli_args or None,
+            force_cache=args.force_cache,
+        )
+    except Exception as e:
+        print(f"Error executing target on Design Automation: {e}", file=sys.stderr)
+        sys.exit(1)
     if res is not None:
         print(res)
 

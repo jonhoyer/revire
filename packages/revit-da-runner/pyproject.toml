@@ -1,21 +1,53 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "revit-da-runner"
-version = "0.1.0"
+version = "1.0.0"
 description = "Stateless APS Design Automation for Revit Python runner and OmniScript AppBundle with content-addressed OSS caching and OS keychain auth."
 readme = "README.md"
-requires-python = ">=3.8"
-license = { text = "MIT" }
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "Lucas Hoyer" }
+    { name = "Jonas Hoyer" },
+]
+keywords = [
+    "revit",
+    "revit-api",
+    "autodesk",
+    "aps",
+    "autodesk-platform-services",
+    "design-automation",
+    "acc",
+    "bim",
+    "aec",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "revit-wire>=0.1.0",
+    "revit-wire>=1.0.0,<2.0.0",
     "keyring>=24.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/fireschnupfen/revire"
+Repository = "https://github.com/fireschnupfen/revire"
+Documentation = "https://github.com/fireschnupfen/revire/tree/HEAD/packages/revit-da-runner"
+Issues = "https://github.com/fireschnupfen/revire/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -31,4 +63,3 @@ include = ["revit_da_runner*"]
 
 [tool.setuptools.package-data]
 revit_da_runner = ["data/*.zip"]
-

@@ -1,6 +1,5 @@
 import base64
 import builtins
-import hashlib
 import io
 import json
 import os
@@ -16,7 +15,7 @@ import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from revit_wire.packaging import compute_file_sha256, get_local_runtime_info
+from revit_wire.packaging import compute_file_sha256, get_local_runtime_info, safe_extract_zip
 from revit_wire.protocol import make_error_response as _wire_make_error, reject_non_json
 
 from . import REVIT_API_AVAILABLE, ExternalEvent, IExternalEventHandler
@@ -33,6 +32,8 @@ _queue = queue.Queue()
 
 _bridge_handler = None
 _bridge_event = None
+_bound_uiapp = None
+_events_registered = False
 _httpd = None
 _active_port = None
 _server_token = None
@@ -132,6 +133,7 @@ def _update_host_metadata(uiapp):
     """Capture Revit version and active document title on the main thread for `/info` discovery."""
     if not REVIT_API_AVAILABLE or uiapp is None:
         return
+    app = None
     try:
         app = getattr(uiapp, "Application", uiapp)
         ver = getattr(app, "VersionNumber", None) or getattr(app, "VersionName", None)
@@ -140,14 +142,24 @@ def _update_host_metadata(uiapp):
     except Exception:
         pass
     try:
+        docs = getattr(app, "Documents", None) if app is not None else None
+        if docs is not None and getattr(docs, "Size", 1) == 0:
+            _host_metadata["document"] = None
+            return
         uidoc = getattr(uiapp, "ActiveUIDocument", None)
         doc = getattr(uidoc, "Document", None) if uidoc else None
-        if doc is not None:
+        if doc is not None and getattr(doc, "IsValidObject", True):
             _host_metadata["document"] = str(getattr(doc, "Title", None) or "") or None
         else:
             _host_metadata["document"] = None
     except Exception:
         pass
+
+
+def _on_ui_state_changed(sender=None, args=None):
+    """Refresh cached document metadata whenever documents are opened, switched, or closed on Revit's main thread."""
+    if _bound_uiapp is not None:
+        _update_host_metadata(_bound_uiapp)
 
 
 def _build_info_payload(server_port=None):
@@ -404,6 +416,16 @@ def _dispatch(
     return job.response
 
 
+def _is_safe_subpath(base_dir, candidate_path):
+    base = os.path.abspath(base_dir)
+    dest = os.path.abspath(candidate_path)
+    try:
+        common = os.path.commonpath([base, dest])
+    except ValueError:
+        return False
+    return os.path.normcase(common) == os.path.normcase(base)
+
+
 def _handle_stage_request(payload):
     """
     Process an incremental content-addressed remote staging request (`POST /stage`).
@@ -423,15 +445,17 @@ def _handle_stage_request(payload):
 
     if project_id:
         safe_id = "".join(c for c in str(project_id) if c.isalnum() or c in ("-", "_"))[:64] or "default"
-        project_dir = os.path.join(cache_root, "projects", safe_id)
+        project_dir = os.path.abspath(os.path.join(cache_root, "projects", safe_id))
         os.makedirs(project_dir, exist_ok=True)
 
         # Write newly uploaded / modified files
         for rel_path, b64_data in files_b64.items():
             norm_rel = rel_path.replace("\\", "/").lstrip("/")
-            if ".." in norm_rel.split("/"):
+            if not norm_rel or ".." in norm_rel.split("/"):
                 continue
-            dest_path = os.path.join(project_dir, norm_rel.replace("/", os.sep))
+            dest_path = os.path.abspath(os.path.join(project_dir, norm_rel.replace("/", os.sep)))
+            if not _is_safe_subpath(project_dir, dest_path):
+                continue
             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
             with open(dest_path, "wb") as fh:
                 fh.write(base64.b64decode(b64_data))
@@ -451,8 +475,8 @@ def _handle_stage_request(payload):
         # Verify all manifest files exist with matching SHA-256
         for rel_path, expected_sha in manifest.items():
             norm_rel = rel_path.replace("\\", "/").lstrip("/")
-            full = os.path.join(project_dir, norm_rel.replace("/", os.sep))
-            if not os.path.isfile(full):
+            full = os.path.abspath(os.path.join(project_dir, norm_rel.replace("/", os.sep)))
+            if not _is_safe_subpath(project_dir, full) or not os.path.isfile(full):
                 missing_files.append(rel_path)
             else:
                 actual_sha = compute_file_sha256(full)
@@ -473,7 +497,7 @@ def _handle_stage_request(payload):
             os.makedirs(site_packages_dir, exist_ok=True)
             zip_bytes = base64.b64decode(deps_zip_b64)
             with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-                zf.extractall(site_packages_dir)
+                safe_extract_zip(zf, site_packages_dir)
             with open(marker, "w", encoding="utf-8") as mf:
                 mf.write(safe_dep)
 
@@ -535,20 +559,83 @@ class _RPCHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def _check_auth(self):
+    def _drain_body(self):
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length > 0:
+            try:
+                self.rfile.read(length)
+            except Exception:
+                pass
+
+    def _check_auth_status(self):
+        """Return `(authorized, used_token)`."""
         srv_cfg = getattr(self.server, "_config_data", None)
         if srv_cfg is None:
             _, srv_cfg = _get_global_config_stat_and_data()
         cfg_token = srv_cfg.get("token") if isinstance(srv_cfg, dict) else None
         expected = _server_token or os.environ.get("REVIT_RPC_TOKEN") or cfg_token
         if not expected:
-            return True
+            return True, False
         auth_header = self.headers.get("Authorization") or ""
         if auth_header == f"Bearer {expected}":
-            return True
-        self.send_response(401)
-        self.end_headers()
-        return False
+            return True, True
+        return False, False
+
+    @staticmethod
+    def _extract_host_name(host_header):
+        h = (host_header or "").strip()
+        if not h:
+            return ""
+        if h.startswith("["):
+            end = h.find("]")
+            return h[: end + 1].lower() if end != -1 else h.lower()
+        return h.split(":", 1)[0].strip().lower()
+
+    def _check_request_guards(self, require_json_post=False):
+        # 1. Reject cross-origin browser requests (CSRF / drive-by RCE protection)
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        origin = (self.headers.get("Origin") or "").strip()
+        if sec_fetch_site == "cross-site" or (require_json_post and origin):
+            self._drain_body()
+            self._respond(
+                {"status": "error", "error": "Cross-origin browser requests are forbidden."},
+                status_code=403,
+            )
+            return False
+
+        # 2. Enforce Bearer token authentication when configured
+        auth_ok, used_token = self._check_auth_status()
+        if not auth_ok:
+            self._drain_body()
+            self.send_response(401)
+            self.end_headers()
+            return False
+
+        # 3. Block DNS-rebinding attacks when bound to loopback without a Bearer token
+        srv_addr = getattr(self.server, "server_address", ("127.0.0.1", PORT))
+        bound_host = srv_addr[0] if isinstance(srv_addr, tuple) else "127.0.0.1"
+        if not used_token and _is_loopback_bind_host(str(bound_host)):
+            req_host = self._extract_host_name(self.headers.get("Host"))
+            if req_host and not _is_loopback_bind_host(req_host):
+                self._drain_body()
+                self._respond(
+                    {"status": "error", "error": f"Forbidden Host header '{req_host}' on loopback server."},
+                    status_code=403,
+                )
+                return False
+
+        # 4. Require Content-Type: application/json on POST endpoints (forces CORS preflight in browsers)
+        if require_json_post:
+            media_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if media_type != "application/json":
+                self._drain_body()
+                self._respond(
+                    {"status": "error", "error": "Content-Type must be application/json."},
+                    status_code=415,
+                )
+                return False
+
+        return True
 
     def _read_json(self):
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -601,7 +688,7 @@ class _RPCHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
 
     def do_POST(self):
-        if not self._check_auth():
+        if not self._check_request_guards(require_json_post=True):
             return
         try:
             if self.path == "/call":
@@ -650,16 +737,14 @@ class _RPCHandler(BaseHTTPRequestHandler):
                 srv_port = getattr(self.server, "server_address", (None, None))[1]
                 self._respond(_build_info_payload(server_port=srv_port))
             else:
-                length = int(self.headers.get("Content-Length", 0) or 0)
-                if length:
-                    self.rfile.read(length)
+                self._drain_body()
                 self.send_response(404)
                 self.end_headers()
         except Exception as e:
             self._respond(_make_error_response(e))
 
     def do_GET(self):
-        if not self._check_auth():
+        if not self._check_request_guards(require_json_post=False):
             return
         if self.path == "/info":
             srv_port = getattr(self.server, "server_address", (None, None))[1]
@@ -671,7 +756,7 @@ class _RPCHandler(BaseHTTPRequestHandler):
 
 def _cleanup_server(sender=None, args=None):
     """Gracefully shut down the server and dispose Revit handles when Revit closes."""
-    global _httpd, _bridge_event, _active_port
+    global _httpd, _bridge_event, _active_port, _bound_uiapp, _events_registered
 
     _stop_server.set()
     if _httpd is not None:
@@ -682,6 +767,25 @@ def _cleanup_server(sender=None, args=None):
             pass
         _httpd = None
     _active_port = None
+
+    if _bound_uiapp is not None and _events_registered:
+        from . import safeguard
+
+        app = getattr(_bound_uiapp, "Application", None)
+        for target_obj, attr, handler in (
+            (_bound_uiapp, "ViewActivated", _on_ui_state_changed),
+            (app, "DocumentOpened", _on_ui_state_changed),
+            (app, "DocumentClosed", _on_ui_state_changed),
+            (app, "FailuresProcessing", safeguard._on_failures_processing),
+        ):
+            if target_obj is not None:
+                try:
+                    ev = getattr(target_obj, attr)
+                    ev -= handler
+                except Exception:
+                    pass
+        _events_registered = False
+    _bound_uiapp = None
 
     if _bridge_event is not None:
         try:
@@ -829,14 +933,16 @@ def start_background_server(
     """
     Start the RPC server on a background thread inside Revit.
 
-    If `safeguard_checker` is not provided, the safeguard will default to ON
-    for every request (rolling back all transactions).
+    `safeguard_checker` may be a zero-argument callable returning a `bool` or a static `bool`:
+      - `None` or `True`: safeguard ON (rolls back all transactions after each call).
+      - `False`: safeguard OFF (assimilates committed transactions into a single Undo step).
     """
-    global _bridge_handler, _bridge_event, _server_token
+    global _bridge_handler, _bridge_event, _server_token, _bound_uiapp, _events_registered
     if not REVIT_API_AVAILABLE or not uiapp:
         return False
 
     _stop_server.clear()
+    _bound_uiapp = uiapp
     if token is not None:
         _server_token = token
 
@@ -850,7 +956,25 @@ def start_background_server(
         _bridge_handler = RevitExecutionHandler()
         _bridge_event = ExternalEvent.Create(_bridge_handler)
 
-    uiapp.ApplicationClosing += _cleanup_server
+    if not _events_registered:
+        try:
+            uiapp.ApplicationClosing += _cleanup_server
+        except Exception:
+            pass
+        app = getattr(uiapp, "Application", None)
+        for target_obj, attr, handler in (
+            (uiapp, "ViewActivated", _on_ui_state_changed),
+            (app, "DocumentOpened", _on_ui_state_changed),
+            (app, "DocumentClosed", _on_ui_state_changed),
+            (app, "FailuresProcessing", safeguard._on_failures_processing),
+        ):
+            if target_obj is not None:
+                try:
+                    ev = getattr(target_obj, attr)
+                    ev += handler
+                except Exception:
+                    pass
+        _events_registered = True
 
     threading.Thread(
         target=_serve,
@@ -858,4 +982,3 @@ def start_background_server(
         daemon=True,
     ).start()
     return True
-

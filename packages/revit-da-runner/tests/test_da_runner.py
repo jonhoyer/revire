@@ -179,3 +179,20 @@ def test_bundle_zip_path_and_output_model_path_resolution(tmp_path, monkeypatch)
     out_file = resolve_output_model_path(str(tmp_path / "sub" / "out.rvt"))
     assert out_file.endswith("out.rvt")
 
+
+def test_cli_version_and_clean_error_exit(monkeypatch, capsys):
+    with pytest.raises(SystemExit) as ver_exc:
+        cli_main(["--version"])
+    assert ver_exc.value.code == 0
+    assert da_runner.__version__ in capsys.readouterr().out
+
+    def failing_main(**kwargs):
+        raise da_runner.RemoteRevitError("boom", "ValueError", "ValueError: boom")
+
+    monkeypatch.setattr(da_runner.pipeline, "main", failing_main)
+    with pytest.raises(SystemExit) as err_exc:
+        cli_main(["-s", "s.py", "-m", "m.rvt"])
+    assert err_exc.value.code == 1
+    assert "boom" in capsys.readouterr().err
+
+

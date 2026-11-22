@@ -7,6 +7,8 @@ inside a running Autodesk Revit session over HTTP/NDJSON with real-time
 `stdout`/`stderr` streaming and incremental remote file staging.
 """
 
+__version__ = "1.0.0"
+
 try:
     from Autodesk.Revit.UI import IExternalEventHandler, ExternalEvent
     REVIT_API_AVAILABLE = True
@@ -37,6 +39,7 @@ from .client import (
 from .server import start_background_server
 
 __all__ = [
+    "__version__",
     "HOST",
     "PORT",
     "REVIT_API_AVAILABLE",

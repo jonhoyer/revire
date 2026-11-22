@@ -132,3 +132,32 @@ def test_conformance_exception_captures_stdout_stderr_and_traceback(tmp_path):
     assert "ValueError: portable failure message" in rpc_env["traceback"]
     assert "ValueError: portable failure message" in da_env["traceback"]
 
+
+def test_conformance_future_annotations_and_sibling_imports(tmp_path):
+    proj_dir = tmp_path / "standalone_with_sibling"
+    proj_dir.mkdir()
+    (proj_dir / "local_helper.py").write_text(
+        "def format_label(cat: str, count: int) -> str:\n    return f'{cat}:{count}'\n",
+        encoding="utf-8",
+    )
+    script = proj_dir / "check_future.py"
+    script.write_text(
+        "from __future__ import annotations\n"
+        "import argparse\n"
+        "import local_helper\n\n"
+        "parser = argparse.ArgumentParser()\n"
+        "parser.add_argument('--cat', default='OST_Walls')\n"
+        "parser.add_argument('--n', type=int, default=3)\n"
+        "args = parser.parse_args()\n"
+        "result = local_helper.format_label(args.cat, args.n)\n",
+        encoding="utf-8",
+    )
+
+    cli_args = ["--cat", "OST_Doors", "--n", "12"]
+    rpc_env = _run_on_revit_rpc(str(script), cli_args=cli_args)
+    da_env = _run_on_da_runner(str(script), tmp_path, cli_args=cli_args)
+
+    assert rpc_env["status"] == da_env["status"] == "success"
+    assert rpc_env["result"] == da_env["result"] == "OST_Doors:12"
+
+

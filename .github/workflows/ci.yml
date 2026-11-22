@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["master", "main"]
   pull_request:
 
 jobs:
@@ -27,7 +27,7 @@ jobs:
       - name: Run unit & conformance test suites
         run: python -m pytest
 
-  build-omniscript-bundle:
+  build-and-verify-packages:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +37,39 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Build OmniScript.bundle.zip
         shell: pwsh
         run: ./packages/revit-da-runner/dotnet/OmniScript/build-bundle.ps1
 
+      - name: Build distributions and validate PyPI metadata
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build packages/revit-wire --outdir dist/revit-wire
+          python -m build packages/revit-rpc --outdir dist/revit-rpc
+          python -m build packages/revit-da-runner --outdir dist/revit-da-runner
+          python -m twine check --strict dist/revit-wire/* dist/revit-rpc/* dist/revit-da-runner/*
+
+      - name: Verify OmniScript.bundle.zip inside revit-da-runner wheel
+        shell: pwsh
+        run: |
+          python -c "
+          import glob, zipfile
+          whls = glob.glob('dist/revit-da-runner/revit_da_runner-*.whl')
+          assert len(whls) == 1, whls
+          with zipfile.ZipFile(whls[0]) as z:
+              names = z.namelist()
+              bundle = [n for n in names if n.endswith('data/OmniScript.bundle.zip')]
+              assert len(bundle) == 1, f'Missing OmniScript.bundle.zip in wheel: {names}'
+              info = z.getinfo(bundle[0])
+              assert info.file_size > 5_000_000, f'Unexpectedly small bundle: {info.file_size}'
+              with zipfile.ZipFile(z.open(bundle[0])) as bz:
+                  pdbs = [n for n in bz.namelist() if n.lower().endswith('.pdb')]
+                  assert not pdbs, f'Release AppBundle should not contain .pdb files: {pdbs}'
+          print('Verified wheel bundle successfully.')
+          "

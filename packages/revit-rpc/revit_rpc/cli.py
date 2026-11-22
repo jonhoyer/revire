@@ -2,6 +2,7 @@ import json
 import os
 import sys
 
+from . import __version__
 from .client import (
     _DEFAULT_HOST,
     _DEFAULT_PORT,
@@ -42,6 +43,7 @@ USAGE = (
     "  --remote                   Force content-addressed remote file/dependency staging\n"
     "  --no-deps                  Skip installing pyproject.toml / requirements.txt / .venv dependencies\n"
     "  --force-deps, --no-cache   Force rebuilding/re-uploading cached dependencies and files\n"
+    "  -V, --version              Show revit-rpc version and exit\n"
     "  -h, --help                 Show this help message and exit"
 )
 
@@ -138,6 +140,9 @@ def _parse_cli_args(argv):
                 opts["dependencies"].append(argv[i])
             elif arg.startswith(("--deps=", "--dependencies=")):
                 opts["dependencies"].append(arg.split("=", 1)[1])
+            elif arg in ("-V", "--version"):
+                print(f"revit-rpc {__version__}")
+                sys.exit(0)
             elif arg in ("-h", "--help"):
                 print(USAGE)
                 sys.exit(0)

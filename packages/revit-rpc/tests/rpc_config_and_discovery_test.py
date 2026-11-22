@@ -73,13 +73,39 @@ def test_persistent_config_save_load_reset_and_cli(tmp_path, monkeypatch):
     assert load_config(include_project_local=False) == {}
 
 
+def _find_free_consecutive_ports(count=2, start=19200, end=19900):
+    import socket
+
+    for base in range(start, end - count):
+        socks = []
+        ok = True
+        for offset in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError:
+                    pass
+            try:
+                s.bind(("127.0.0.1", base + offset))
+                socks.append(s)
+            except OSError:
+                ok = False
+                break
+        for s in socks:
+            s.close()
+        if ok:
+            return base
+    return start
+
+
 def test_multi_server_port_autoincrement_discovery_target_and_fallback(tmp_path, monkeypatch):
     """
     Verify:
-      1. Starting a second server on an occupied base port (`9210`) auto-increments to `9211`.
+      1. Starting a second server on an occupied base port auto-increments to `base_port + 1`.
       2. `discover_instances` and `revit-rpc status` find both active instances over HTTP `/info`.
       3. `--target` selects a specific instance by port, version, or document substring.
-      4. When the primary server (`9210`) shuts down, the client automatically falls back to `9211`.
+      4. When the primary server shuts down, the client automatically falls back to `base_port + 1`.
     """
     cfg_file = tmp_path / "config.json"
     monkeypatch.setenv("REVIT_RPC_CONFIG_PATH", str(cfg_file))
@@ -87,21 +113,24 @@ def test_multi_server_port_autoincrement_discovery_target_and_fallback(tmp_path,
     monkeypatch.setattr(client_module, "PORT", 9001)
     client_module._autodetected_port_by_host.clear()
 
-    base_port = 9210
-    httpd1, _, port1 = server_module._bind_http_server("127.0.0.1", base_port, auto_increment=True)
-    # Second server requested on the same base_port (9210) must auto-increment to 9211!
-    httpd2, _, port2 = server_module._bind_http_server("127.0.0.1", base_port, auto_increment=True)
-
-    assert port1 == base_port
-    assert port2 == base_port + 1
-
-    t1 = threading.Thread(target=httpd1.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-    t2 = threading.Thread(target=httpd2.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-    t1.start()
-    t2.start()
-    time.sleep(0.15)
+    base_port = _find_free_consecutive_ports(2)
+    httpd1 = None
+    httpd2 = None
 
     try:
+        httpd1, _, port1 = server_module._bind_http_server("127.0.0.1", base_port, auto_increment=True)
+        # Second server requested on the same base_port must auto-increment to port1 + 1!
+        httpd2, _, port2 = server_module._bind_http_server("127.0.0.1", port1, auto_increment=True)
+
+        assert port1 == base_port
+        assert port2 == port1 + 1
+
+        t1 = threading.Thread(target=httpd1.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t2 = threading.Thread(target=httpd2.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t1.start()
+        t2.start()
+        time.sleep(0.15)
+
         monkeypatch.setitem(server_module._host_metadata, "version", "2025")
         monkeypatch.setitem(server_module._host_metadata, "document", "Hospital_Central.rvt")
 

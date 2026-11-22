@@ -34,9 +34,9 @@ New-Item -ItemType Directory -Force -Path $pythonDestDir | Out-Null
 # Copy PackageContents.xml to OmniScript.bundle/
 Copy-Item -Path (Join-Path $projectDir "PackageContents.xml") -Destination (Join-Path $bundleRoot "PackageContents.xml")
 
-# Copy compiled DLLs and .addin to OmniScript.bundle/Contents/
+# Copy compiled DLLs and .addin to OmniScript.bundle/Contents/ (excluding debug .pdb files)
 $binDir = Join-Path $projectDir "bin\Release"
-Copy-Item -Path "$binDir\*" -Destination $contentsDir -Recurse
+Copy-Item -Path "$binDir\*" -Destination $contentsDir -Recurse -Exclude "*.pdb"
 
 # Extract embedded Python into OmniScript.bundle/Contents/python/
 Expand-Archive -Path $cachedPythonZip -DestinationPath $pythonDestDir -Force

@@ -2,6 +2,8 @@
 revit-wire: Shared runtime contract, target/GitHub resolution, content-addressed
 manifest hashing, and ABI wheelhouse builder for `revit-rpc` and `revit-da-runner`.
 """
+__version__ = "1.0.0"
+
 from .protocol import (
     RemoteRevitError,
     ensure_valid_std_streams,
@@ -45,11 +47,13 @@ from .packaging import (
     resolve_github_commit_sha,
     resolve_target,
     run_wheelhouse_install,
+    safe_extract_zip,
     stage_dependencies_dir,
     zip_project_directory,
 )
 
 __all__ = [
+    "__version__",
     "RemoteRevitError",
     "ResolvedTarget",
     "build_pip_install_cmd",
@@ -89,6 +93,7 @@ __all__ = [
     "resolve_github_commit_sha",
     "resolve_target",
     "run_wheelhouse_install",
+    "safe_extract_zip",
     "stage_dependencies_dir",
     "validate_json_result",
     "zip_project_directory",
