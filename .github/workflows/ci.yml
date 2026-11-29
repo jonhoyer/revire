@@ -7,10 +7,12 @@ on:
 
 jobs:
   test-python:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        os: ["windows-latest", "ubuntu-latest"]
+        python-version: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v4
 
@@ -37,10 +39,12 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.10 and 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: |
+            3.12
+            3.10
 
       - name: Build OmniScript.bundle.zip
         shell: pwsh
@@ -55,21 +59,47 @@ jobs:
           python -m build packages/revit-da-runner --outdir dist/revit-da-runner
           python -m twine check --strict dist/revit-wire/* dist/revit-rpc/* dist/revit-da-runner/*
 
-      - name: Verify OmniScript.bundle.zip inside revit-da-runner wheel
+      - name: Verify OmniScript.bundle.zip and third-party notices in sdist and wheel
         shell: pwsh
         run: |
           python -c "
-          import glob, zipfile
+          import glob, tarfile, zipfile
+          sdists = glob.glob('dist/revit-da-runner/revit_da_runner-*.tar.gz')
+          assert len(sdists) == 1, sdists
+          with tarfile.open(sdists[0], 'r:gz') as tf:
+              tnames = tf.getnames()
+              assert any(n.endswith('/THIRD_PARTY_NOTICES.md') for n in tnames), tnames
+              assert any(n.endswith('/LICENSE') for n in tnames), tnames
+
           whls = glob.glob('dist/revit-da-runner/revit_da_runner-*.whl')
           assert len(whls) == 1, whls
           with zipfile.ZipFile(whls[0]) as z:
               names = z.namelist()
+              lic_notices = [n for n in names if n.endswith('licenses/THIRD_PARTY_NOTICES.md')]
+              assert len(lic_notices) == 1, f'Missing THIRD_PARTY_NOTICES.md in wheel dist-info: {names}'
+              notices_text = z.read(lic_notices[0]).decode('utf-8')
+              assert 'DesignAutomationBridge' in notices_text and 'Python.NET' in notices_text
+
               bundle = [n for n in names if n.endswith('data/OmniScript.bundle.zip')]
               assert len(bundle) == 1, f'Missing OmniScript.bundle.zip in wheel: {names}'
               info = z.getinfo(bundle[0])
               assert info.file_size > 5_000_000, f'Unexpectedly small bundle: {info.file_size}'
               with zipfile.ZipFile(z.open(bundle[0])) as bz:
-                  pdbs = [n for n in bz.namelist() if n.lower().endswith('.pdb')]
+                  bnames = bz.namelist()
+                  pdbs = [n for n in bnames if n.lower().endswith('.pdb')]
                   assert not pdbs, f'Release AppBundle should not contain .pdb files: {pdbs}'
-          print('Verified wheel bundle successfully.')
+                  assert any(n.endswith('OmniScript.bundle/THIRD_PARTY_NOTICES.md') for n in bnames), bnames
+                  assert any(n.endswith('Contents/python/LICENSE.txt') for n in bnames), bnames
+          print('Verified sdist, wheel licenses, and OmniScript.bundle.zip successfully.')
           "
+
+      - name: Verify clean wheel installation on declared minimum Python 3.10
+        shell: pwsh
+        run: |
+          py -3.10 -m venv "$env:RUNNER_TEMP\venv310"
+          & "$env:RUNNER_TEMP\venv310\Scripts\python.exe" -m pip install --upgrade pip
+          & "$env:RUNNER_TEMP\venv310\Scripts\python.exe" -m pip install --no-index --find-links dist/revit-wire --find-links dist/revit-rpc revit-wire==1.0.0 revit-rpc==1.0.0
+          & "$env:RUNNER_TEMP\venv310\Scripts\python.exe" -m pip install --find-links dist/revit-wire --find-links dist/revit-da-runner revit-da-runner==1.0.0
+          & "$env:RUNNER_TEMP\venv310\Scripts\python.exe" -m pip check
+          & "$env:RUNNER_TEMP\venv310\Scripts\revit-rpc.exe" --version
+          & "$env:RUNNER_TEMP\venv310\Scripts\revit-da-runner.exe" --version

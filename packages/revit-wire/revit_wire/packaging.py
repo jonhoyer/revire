@@ -50,10 +50,87 @@ _SKIP_DIRS = {
     "dist",
 }
 
-_SKIP_EXTENSIONS = (".pyc", ".pyo", ".pyd", ".rvt", ".rfa", ".rte")
+_SECRET_DIRS = {
+    ".aws",
+    ".ssh",
+    ".gnupg",
+    ".azure",
+    ".kube",
+    ".docker",
+}
+
+_ROUTINE_SKIP_FILES = {
+    ".revire_complete",
+    ".ds_store",
+    "thumbs.db",
+}
+
+_ROUTINE_SKIP_EXTENSIONS = (".pyc", ".pyo", ".pyd", ".rvt", ".rfa", ".rte")
+
+_SECRET_EXACT_FILES = {
+    ".env",
+    "credentials.json",
+    "local.settings.json",
+    ".token_cache.json",
+    "token_cache.json",
+    ".entra_token_cache.json",
+    "entra_token_cache.json",
+    ".pypirc",
+    ".npmrc",
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+}
+
+_SAFE_ENV_TEMPLATES = {
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+}
+
+_SECRET_EXTENSIONS = (".local.json", ".pem", ".key", ".pfx", ".p12", ".kdbx")
+
+_TOKEN_CACHE_PATTERN = re.compile(r"^\.?token_cache_[a-z0-9._-]+\.json$")
+_BARE_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
 
 _INTERNAL_PACKAGES = {"revit-rpc", "revit-wire", "revit-da-runner"}
 _PACKAGING_TOOLS = {"pip", "setuptools", "wheel", "distribute"}
+
+
+def _is_routine_skipped_file(fname):
+    low = fname.lower()
+    return low in _ROUTINE_SKIP_FILES or low.endswith(_ROUTINE_SKIP_EXTENSIONS)
+
+
+def _is_secret_skipped_file(fname):
+    low = fname.lower()
+    if low in _SECRET_EXACT_FILES:
+        return True
+    if low.startswith(".env.") and low not in _SAFE_ENV_TEMPLATES:
+        return True
+    if low.endswith(_SECRET_EXTENSIONS):
+        return True
+    if _TOKEN_CACHE_PATTERN.match(low):
+        return True
+    return False
+
+
+def _is_skipped_project_file(fname):
+    """Return True if `fname` is excluded from packaged project archives and RPC manifests."""
+    return _is_routine_skipped_file(fname) or _is_secret_skipped_file(fname)
+
+
+def is_within_project_root(project_root, candidate_path):
+    """Return True if `candidate_path` resolves (following symlinks and Windows junctions) inside `project_root`."""
+    try:
+        root_real = os.path.realpath(os.path.abspath(project_root))
+        cand_real = os.path.realpath(os.path.abspath(candidate_path))
+        common = os.path.commonpath([root_real, cand_real])
+    except (OSError, ValueError):
+        return False
+    return os.path.normcase(common) == os.path.normcase(root_real)
 
 
 def get_cache_root(override=None):
@@ -216,12 +293,39 @@ def parse_requirements_txt(content_str):
     return deps
 
 
+def split_bare_comma_shorthand(value):
+    """
+    Expand comma shorthand (e.g. `'openpyxl,pillow'`) ONLY when every comma-separated
+    token is a bare package name without version specifiers, extras, markers, or URLs.
+    Otherwise preserve `value` intact as a single PEP 508 requirement string.
+    """
+    if not value or not isinstance(value, str):
+        return []
+    expanded = []
+    for raw_line in re.split(r"\n+", value):
+        s = raw_line.strip()
+        if not s:
+            continue
+        if "," in s:
+            parts = [p.strip() for p in s.split(",")]
+            if len(parts) >= 2 and all(p and _BARE_PKG_NAME_RE.match(p) for p in parts):
+                expanded.extend(parts)
+                continue
+        expanded.append(s)
+    return expanded
+
+
 def normalize_dependency_list(dependencies):
-    """Normalize a list or comma/newline-separated string of pip requirement specs into a deduplicated list."""
+    """
+    Normalize pip requirement specs into a deduplicated list.
+    String inputs support newline separation and bare-package comma shorthand (`'a,b'`).
+    List/tuple inputs preserve each element as a single requirement string (including
+    extras, version ranges, quoted markers, and direct URLs containing commas).
+    """
     if not dependencies:
         return []
     if isinstance(dependencies, str):
-        items = re.split(r"[,\n]+", dependencies)
+        items = split_bare_comma_shorthand(dependencies)
     else:
         items = list(dependencies)
 
@@ -400,7 +504,7 @@ def _resolve_github_token(github_token=None):
     Resolve a GitHub token from:
       1. Explicit `github_token` argument
       2. `GITHUB_TOKEN` or `GH_TOKEN` environment variables
-      3. Optional OS keychain entry (`keyring` under service `'revit-da-runner'`, key `'GITHUB_TOKEN'`)
+      3. Optional OS keychain entry (`keyring` under services `'revire'`, `'revit-rpc'`, `'revit-da-runner'`, key `'GITHUB_TOKEN'`)
       4. Active GitHub CLI session (`gh auth token`), if `gh` is installed and authenticated
     """
     token = (
@@ -415,9 +519,10 @@ def _resolve_github_token(github_token=None):
     try:
         import keyring
 
-        kr_token = (keyring.get_password("revit-da-runner", "GITHUB_TOKEN") or "").strip()
-        if kr_token:
-            return kr_token
+        for svc in ("revire", "revit-rpc", "revit-da-runner"):
+            kr_token = (keyring.get_password(svc, "GITHUB_TOKEN") or "").strip()
+            if kr_token:
+                return kr_token
     except Exception:
         pass
 
@@ -721,18 +826,48 @@ def resolve_target(target, cli_args=None, is_module=False, github_token=None, fo
 
 
 def iter_project_files(directory):
-    """Yield `(rel_posix_path, abs_path)` for all packageable files inside `directory`."""
+    """
+    Yield `(rel_posix_path, abs_path)` for all packageable source files inside `directory`.
+    Prunes credential directories, skips secret/credential files (printing one summary line
+    to `stderr`), and rejects symlinks/junctions resolving outside `directory`.
+    """
     base = os.path.abspath(directory)
-    for root, dirs, files in os.walk(base):
-        dirs[:] = sorted(
-            d for d in dirs if d not in _SKIP_DIRS and not d.endswith(".egg-info")
-        )
-        for fname in sorted(files):
-            if fname == ".revire_complete" or fname.endswith(_SKIP_EXTENSIONS):
+    skipped_notices = []
+
+    for root, dirs, files in os.walk(base, followlinks=False):
+        kept_dirs = []
+        for d in sorted(dirs):
+            low_d = d.lower()
+            if d in _SKIP_DIRS or low_d in _SKIP_DIRS or low_d.endswith(".egg-info"):
                 continue
+            sub_full = os.path.join(root, d)
+            rel_dir = os.path.relpath(sub_full, base).replace("\\", "/")
+            if low_d in _SECRET_DIRS:
+                skipped_notices.append(f"{rel_dir}/")
+                continue
+            if not is_within_project_root(base, sub_full):
+                skipped_notices.append(f"{rel_dir}/ (outside project root)")
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in sorted(files):
             full_path = os.path.join(root, fname)
             rel_path = os.path.relpath(full_path, base).replace("\\", "/")
+            if _is_skipped_project_file(fname):
+                if _is_secret_skipped_file(fname):
+                    skipped_notices.append(rel_path)
+                continue
+            if not is_within_project_root(base, full_path):
+                skipped_notices.append(f"{rel_path} (outside project root)")
+                continue
             yield rel_path, full_path
+
+    if skipped_notices:
+        print(
+            f"WARNING: Excluded {len(skipped_notices)} sensitive or external path(s) from project bundle: {', '.join(skipped_notices)}",
+            file=sys.stderr,
+        )
 
 
 def compute_file_sha256(file_path):
@@ -796,7 +931,12 @@ def _find_local_sibling_modules(source, entry_dir, entry_file):
     abs_entry = os.path.abspath(entry_file)
     for mod_name in sorted(cand_names):
         py_cand = os.path.abspath(os.path.join(entry_dir, f"{mod_name}.py"))
-        if py_cand != abs_entry and os.path.isfile(py_cand):
+        if (
+            py_cand != abs_entry
+            and os.path.isfile(py_cand)
+            and not _is_secret_skipped_file(os.path.basename(py_cand))
+            and is_within_project_root(entry_dir, py_cand)
+        ):
             siblings.append(py_cand)
     return siblings
 
@@ -938,7 +1078,7 @@ def resolve_da_script(script_input, cli_args=None, github_token=None, force_cach
       1. GitHub URL (`https://github.com/owner/repo...`)
       2. Local package / project directory
       3. Local `.py` script file
-      4. Raw inline Python code string
+      4. Raw inline Python code string (evaluated as an expression when possible, else statements)
     """
     if not script_input or not isinstance(script_input, str):
         raise ValueError("script_input must be a non-empty string.")
@@ -1002,7 +1142,6 @@ def resolve_da_script(script_input, cli_args=None, github_token=None, force_cach
         pack_root = resolved.project_root or os.path.dirname(resolved.entry_file)
         pkg_parent = find_package_root_parent(resolved.entry_file)
         if os.path.isfile(os.path.join(pack_root, "__init__.py")) and pkg_parent != pack_root:
-            # Target was pointed directly at a package subfolder (e.g. `my_pkg/` containing `__init__.py`)
             pkg_folder_name = os.path.basename(pack_root)
             zip_bytes = zip_project_directory(pack_root, arc_prefix=pkg_folder_name)
             rel_inside_pkg = os.path.relpath(resolved.entry_file, pack_root).replace("\\", "/")
@@ -1016,11 +1155,31 @@ def resolve_da_script(script_input, cli_args=None, github_token=None, force_cach
             resolved.dependencies,
         )
 
-    if is_single_line and (s.endswith(".py") or os.sep in s or "/" in s):
+    # A single-line input ending in .py that does not exist is always a missing-file error
+    if is_single_line and s.lower().endswith(".py"):
         raise FileNotFoundError(f"Script file or directory not found: {s}")
 
-    # Inline Python code string
+    # Inline Python code string: check expression vs statements, and reject non-Python path inputs containing slashes
     code_str = script_input
+    is_expr = False
+    is_valid_python = False
+    try:
+        compile(code_str, "<inline>", "eval")
+        is_expr = True
+        is_valid_python = True
+    except SyntaxError:
+        try:
+            compile(code_str, "<inline>", "exec")
+            is_valid_python = True
+        except SyntaxError:
+            is_valid_python = False
+
+    if not is_valid_python and is_single_line and (os.sep in s or "/" in s):
+        raise FileNotFoundError(f"Script file or directory not found: {s}")
+
+    if is_expr:
+        code_str = f"result = eval(compile({code_str!r}, '<inline>', 'eval'), globals())\n"
+
     if cli_args:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:

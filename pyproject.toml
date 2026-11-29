@@ -3,7 +3,7 @@ name = "revire-workspace"
 version = "1.0.0"
 description = "Revire monorepo — Write Python once, run in live Revit (revit-rpc) or APS Design Automation (revit-da-runner) over a shared runtime wire (revit-wire)."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 license = { file = "LICENSE" }
 authors = [
     { name = "Jonas Hoyer" },

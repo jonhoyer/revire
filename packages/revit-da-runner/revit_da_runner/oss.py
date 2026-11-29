@@ -92,7 +92,7 @@ def upload_bytes_to_oss(token, bucket_key, object_key, data_bytes, label=None):
     upload_url = sign_resp["urls"][0]
     upload_key = sign_resp["uploadKey"]
 
-    put_status, put_resp = api_request("PUT", upload_url, data=data_bytes)
+    put_status, put_resp = api_request("PUT", upload_url, data=data_bytes, timeout=300)
     if put_status not in (200, 201):
         raise RuntimeError(f"Failed to PUT data to S3 ({put_status}): {put_resp}")
 
@@ -222,7 +222,7 @@ def download_bytes_from_oss(token, bucket_key, object_key):
         raise RuntimeError(f"Failed to get signed S3 download URL ({status}): {sign_resp}")
 
     download_url = sign_resp["url"]
-    dl_status, dl_bytes = api_request("GET", download_url)
+    dl_status, dl_bytes = api_request("GET", download_url, timeout=300)
     if dl_status != 200:
         raise RuntimeError(f"Failed to download from S3 ({dl_status})")
 

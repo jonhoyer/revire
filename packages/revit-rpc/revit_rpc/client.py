@@ -1,5 +1,6 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib
 import json
 import os
@@ -17,6 +18,8 @@ from revit_wire.packaging import (
     find_client_distribution_spec,
     get_client_site_packages,
     get_local_runtime_info,
+    is_valid_module_name,
+    is_within_project_root,
     normalize_dependency_list,
     resolve_target,
 )
@@ -25,7 +28,7 @@ _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 9001
 HOST = _DEFAULT_HOST
 PORT = _DEFAULT_PORT
-DEFAULT_DISCOVERY_COUNT = 5
+DEFAULT_DISCOVERY_COUNT = 10
 
 _autodetected_port_by_host = {}
 _runtime_info_by_url = {}
@@ -88,7 +91,7 @@ def load_config(include_project_local=True, cwd=None):
 
 
 def save_config(data, project_local=False, merge=True, cwd=None):
-    """Persist configuration values (`host`, `port`, `url`, `token`) to `config.json`."""
+    """Persist configuration values (`host`, `bind_host`, `port`, `url`, `token`) to `config.json`."""
     path = get_config_path(project_local=project_local, cwd=cwd)
     current = _read_json_file(path) if merge else {}
     for k, v in (data or {}).items():
@@ -132,6 +135,7 @@ def configure(
     project_local=False,
     interactive=False,
     cwd=None,
+    bind_host=None,
 ):
     """Update persistent `revit-rpc` configuration directly or interactively."""
     current = load_config(include_project_local=project_local, cwd=cwd)
@@ -153,6 +157,8 @@ def configure(
     updates = {}
     if host is not None:
         updates["host"] = str(host).strip()
+    if bind_host is not None:
+        updates["bind_host"] = str(bind_host).strip()
     if port is not None:
         updates["port"] = int(port)
     if url is not None:
@@ -277,7 +283,7 @@ def resolve_target_instance(
     target_instance,
     host=None,
     start_port=None,
-    count=10,
+    count=DEFAULT_DISCOVERY_COUNT,
     token=None,
 ):
     """Resolve a `--target <port|version|document_substring>` query to an active port on `host`."""
@@ -291,24 +297,20 @@ def resolve_target_instance(
         count=count,
         token=token,
     )
-    # 1. Exact port match among discovered instances
     for inst in instances:
         if str(inst.get("port")) == query:
             return int(inst["port"])
 
-    # 2. Exact or substring match on Revit version (e.g. "2025")
     for inst in instances:
         ver = str(inst.get("version") or "")
         if ver and (ver == query or query.lower() in ver.lower()):
             return int(inst["port"])
 
-    # 3. Substring match on active document name (e.g. "Hospital")
     for inst in instances:
         doc_title = str(inst.get("document") or "")
         if doc_title and query.lower() in doc_title.lower():
             return int(inst["port"])
 
-    # 4. Direct numeric port fallback
     if query.isdigit():
         return int(query)
 
@@ -372,6 +374,26 @@ def _open_rpc_request(base_url, path, body, headers, http_timeout):
     return urllib.request.urlopen(request, timeout=http_timeout)
 
 
+def _is_connect_refused(exc):
+    """
+    Return True strictly when the OS refused the TCP connection during handshake
+    before any request bytes were accepted. Timeouts, resets, and HTTP errors return False.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    target = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(target, ConnectionRefusedError):
+        return True
+    if isinstance(target, TimeoutError):
+        return False
+    if isinstance(target, OSError):
+        if getattr(target, "errno", None) == errno.ECONNREFUSED:
+            return True
+        if getattr(target, "winerror", None) == 10061:
+            return True
+    return False
+
+
 def _post(
     path,
     payload,
@@ -410,7 +432,7 @@ def _post(
     try:
         resp_ctx = _open_rpc_request(base_url, path, body, headers, http_timeout)
     except (urllib.error.URLError, OSError) as exc:
-        if isinstance(exc, urllib.error.HTTPError):
+        if not _is_connect_refused(exc):
             raise
         if port is not None or url is not None or target_instance is not None:
             raise
@@ -419,7 +441,11 @@ def _post(
         base_port = parsed.port or _DEFAULT_PORT
         _runtime_info_by_url.pop(base_url, None)
         _autodetected_port_by_host.pop(target_host, None)
-        scan_start = min(base_port, _DEFAULT_PORT) if base_port - _DEFAULT_PORT < DEFAULT_DISCOVERY_COUNT and base_port >= _DEFAULT_PORT else base_port
+        scan_start = (
+            min(base_port, _DEFAULT_PORT)
+            if base_port - _DEFAULT_PORT < DEFAULT_DISCOVERY_COUNT and base_port >= _DEFAULT_PORT
+            else base_port
+        )
         instances = discover_instances(
             host=target_host,
             start_port=scan_start,
@@ -430,7 +456,7 @@ def _post(
             raise
         alt_port = int(instances[0]["port"])
         _autodetected_port_by_host[target_host] = alt_port
-        base_url = f"http://{target_host}:{alt_port}"
+        base_url = _format_http_base_url(target_host, alt_port)
         resp_ctx = _open_rpc_request(base_url, path, body, headers, http_timeout)
 
     with resp_ctx as resp:
@@ -571,9 +597,9 @@ def stage_remote_target(
     project_id = None
     manifest = {}
     files_b64 = {}
+    abs_root = os.path.abspath(project_root) if (project_root and os.path.isdir(project_root)) else None
 
-    if project_root and os.path.isdir(project_root):
-        abs_root = os.path.abspath(project_root)
+    if abs_root:
         project_id = (
             f"{os.path.basename(abs_root)}-"
             f"{hashlib.sha256(abs_root.encode('utf-8')).hexdigest()[:12]}"
@@ -582,6 +608,10 @@ def stage_remote_target(
         for rel_path, sha in manifest.items():
             if force or prev_manifest.get(rel_path) != sha:
                 full_path = os.path.join(abs_root, rel_path.replace("/", os.sep))
+                if not is_within_project_root(abs_root, full_path):
+                    raise RuntimeError(
+                        f"Refusing to stage file resolving outside project root: {rel_path!r}"
+                    )
                 with open(full_path, "rb") as fh:
                     files_b64[rel_path] = base64.b64encode(fh.read()).decode("ascii")
 
@@ -640,7 +670,15 @@ def stage_remote_target(
     if resp.get("status") == "cache_miss":
         retry_files_b64 = {}
         for rel_path in resp.get("missing_files") or []:
-            full_path = os.path.join(project_root, rel_path.replace("/", os.sep))
+            if rel_path not in manifest or abs_root is None:
+                raise RuntimeError(
+                    f"Remote server requested file outside manifest: {rel_path!r}"
+                )
+            full_path = os.path.join(abs_root, rel_path.replace("/", os.sep))
+            if not is_within_project_root(abs_root, full_path):
+                raise RuntimeError(
+                    f"Refusing to stage file resolving outside project root on retry: {rel_path!r}"
+                )
             with open(full_path, "rb") as fh:
                 retry_files_b64[rel_path] = base64.b64encode(fh.read()).decode("ascii")
 
@@ -664,7 +702,13 @@ def stage_remote_target(
             retry_deps_b64 = base64.b64encode(zip_bytes).decode("ascii")
 
         retry_extra = {}
-        missing_extra_set = set(resp.get("missing_extra_files") or [])
+        missing_extra_list = resp.get("missing_extra_files") or []
+        for logical_name in missing_extra_list:
+            if logical_name not in extra_payload:
+                raise RuntimeError(
+                    f"Remote server requested unknown extra file: {logical_name!r}"
+                )
+        missing_extra_set = set(missing_extra_list)
         for logical_name, abs_path in (extra_files_map or {}).items():
             entry = dict(extra_payload[logical_name])
             if logical_name in missing_extra_set and "b64" not in entry:
@@ -751,6 +795,7 @@ def exec_code(
     token=None,
     timeout=None,
     target_instance=None,
+    remote=None,
 ):
     """Run raw Python source inside Revit via `POST /exec`.
 
@@ -783,7 +828,7 @@ def exec_code(
         target_instance = None
 
     payload = {"code": code}
-    if not _is_remote_endpoint(host=host, port=port, url=url):
+    if not _is_remote_endpoint(host=host, port=port, url=url, remote=remote):
         local_ver, _ = get_local_runtime_info()
         server_ver, server_platform = get_server_runtime_info(
             host=host, port=port, url=url, token=token
@@ -881,7 +926,6 @@ def run(
     extra_deps = list(explicit_deps)
 
     if resolved.module_name and install_deps:
-        # Always stage the CLI tool distribution when remote OR when Python minor versions differ
         if is_remote or server_ver != local_ver:
             mod_spec = find_client_distribution_spec(resolved.module_name)
             if mod_spec and mod_spec not in extra_deps:
@@ -946,7 +990,6 @@ def run(
             timeout=timeout,
         )
 
-    # Local execution path (client and Revit share the local filesystem)
     paths = []
     if install_deps:
         if declared_deps and resolved.project_root:
@@ -1000,7 +1043,37 @@ def run(
     )
 
 
-run_module = run
+def run_module(
+    target,
+    cli_args=None,
+    host=None,
+    port=None,
+    url=None,
+    token=None,
+    timeout=None,
+    **kwargs,
+):
+    """
+    Execute a named Python module (`run_module('pytest')`) or a legacy explicit
+    package directory path (`run_module('./my_pkg')`) inside Revit.
+    Prefer `run(path)` for new path-based calls.
+    """
+    __tracebackhide__ = True
+    if "is_module" not in kwargs:
+        t_str = str(target or "").strip()
+        kwargs["is_module"] = bool(
+            is_valid_module_name(t_str) and not t_str.lower().endswith(".py")
+        )
+    return run(
+        target,
+        cli_args=cli_args,
+        host=host,
+        port=port,
+        url=url,
+        token=token,
+        timeout=timeout,
+        **kwargs,
+    )
 
 
 def run_file(path, cli_args=None, host=None, port=None, url=None, token=None, timeout=None, **kwargs):
@@ -1016,4 +1089,3 @@ def run_file(path, cli_args=None, host=None, port=None, url=None, token=None, ti
         timeout=timeout,
         **kwargs,
     )
-

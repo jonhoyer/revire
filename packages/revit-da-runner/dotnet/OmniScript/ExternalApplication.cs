@@ -241,7 +241,10 @@ public class ExternalApplication : IExternalDBApplication
 
             var fileSize = new FileInfo(localFilePath).Length;
             Logger.Info($"Downloaded '{safeFileName}' ({fileSize} bytes).");
-            result[safeFileName] = localFilePath;
+            if (!string.Equals(safeFileName, "dependencies.zip", StringComparison.OrdinalIgnoreCase))
+            {
+                result[safeFileName] = localFilePath;
+            }
         }
 
         return result;
@@ -259,7 +262,44 @@ public class ExternalApplication : IExternalDBApplication
                 if (!Directory.Exists(depsDir))
                 {
                     Logger.Info($"Extracting Python dependencies from '{depsZip}' into '{depsDir}'...");
-                    System.IO.Compression.ZipFile.ExtractToDirectory(depsZip, depsDir, overwriteFiles: true);
+                    var fullDepsRoot = Path.GetFullPath(depsDir);
+                    Directory.CreateDirectory(fullDepsRoot);
+                    var prefixWithSep = fullDepsRoot.EndsWith(Path.DirectorySeparatorChar)
+                        ? fullDepsRoot
+                        : fullDepsRoot + Path.DirectorySeparatorChar;
+
+                    using var archive = System.IO.Compression.ZipFile.OpenRead(depsZip);
+                    foreach (var entry in archive.Entries)
+                    {
+                        var normEntry = entry.FullName.Replace('\\', '/');
+                        if (string.IsNullOrEmpty(normEntry) || normEntry.StartsWith('/'))
+                        {
+                            continue;
+                        }
+
+                        var destPath = Path.GetFullPath(Path.Combine(fullDepsRoot, normEntry.Replace('/', Path.DirectorySeparatorChar)));
+                        if (!destPath.Equals(fullDepsRoot, StringComparison.OrdinalIgnoreCase) &&
+                            !destPath.StartsWith(prefixWithSep, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidOperationException($"Unsafe path in dependencies.zip: '{entry.FullName}'");
+                        }
+
+                        if (normEntry.EndsWith('/'))
+                        {
+                            Directory.CreateDirectory(destPath);
+                        }
+                        else
+                        {
+                            var parent = Path.GetDirectoryName(destPath);
+                            if (!string.IsNullOrEmpty(parent))
+                            {
+                                Directory.CreateDirectory(parent);
+                            }
+                            using var entryStream = entry.Open();
+                            using var outStream = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                            entryStream.CopyTo(outStream);
+                        }
+                    }
                     Logger.Info($"Successfully extracted Python dependencies into '{depsDir}'.");
                 }
                 else

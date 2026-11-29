@@ -37,16 +37,19 @@ def _extract_omniscript_runner_code():
     return m.group(1)
 
 
-def _run_on_revit_rpc(target_path, cli_args=None, files=None):
-    resolved = resolve_target(target_path, cli_args=cli_args)
-    argv = [resolved.entry_file] + list(cli_args or [])
-    job = _Job(
-        file=resolved.entry_file,
-        argv=argv,
-        cwd=resolved.project_root,
-        paths=resolved.sys_paths,
-        files=files or {},
-    )
+def _run_on_revit_rpc(target_path, cli_args=None, files=None, inline=False):
+    if inline:
+        job = _Job(code=target_path, files=files or {})
+    else:
+        resolved = resolve_target(target_path, cli_args=cli_args)
+        argv = [resolved.entry_file] + list(cli_args or [])
+        job = _Job(
+            file=resolved.entry_file,
+            argv=argv,
+            cwd=resolved.project_root,
+            paths=resolved.sys_paths,
+            files=files or {},
+        )
     while not _queue.empty():
         _queue.get()
     _queue.put(job)
@@ -54,7 +57,7 @@ def _run_on_revit_rpc(target_path, cli_args=None, files=None):
     return job.response
 
 
-def _run_on_da_runner(target_path, tmp_path, cli_args=None, files=None):
+def _run_on_da_runner(target_path, tmp_path, cli_args=None, files=None, return_raw=False):
     script_bytes, _ = resolve_da_script(target_path, cli_args=cli_args)
     work_dir = tmp_path / "da_sandbox"
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -73,6 +76,8 @@ def _run_on_da_runner(target_path, tmp_path, cli_args=None, files=None):
         builtins.__revit__ = None
         builtins.files = dict(files or {})
         raw_json = run_fn(str(script_file))
+        if return_raw:
+            return raw_json, json.loads(raw_json)
         return json.loads(raw_json)
     finally:
         os.chdir(old_cwd)
@@ -161,3 +166,49 @@ def test_conformance_future_annotations_and_sibling_imports(tmp_path):
     assert rpc_env["result"] == da_env["result"] == "OST_Doors:12"
 
 
+def test_conformance_inline_expression_system_exit_argparse_help_and_null_result(tmp_path):
+    """
+    Verify Issue 7.5 parity across `revit-rpc` and `revit-da-runner`:
+      - Inline expression `'21 / 2'` returns `10.5`
+      - `sys.exit(0)` and `argparse --help` succeed (`status == 'success'`)
+      - `sys.exit(2)` fails (`status == 'error'`, `error_type == 'SystemExit'`)
+      - `result = None` preserves explicit `'result': None` key on both runners
+    """
+    # 1. Inline expression with division slash: `21 / 2` -> `10.5`
+    rpc_expr = _run_on_revit_rpc("21 / 2", inline=True)
+    da_expr = _run_on_da_runner("21 / 2", tmp_path / "expr")
+    assert rpc_expr["status"] == da_expr["status"] == "success"
+    assert rpc_expr["result"] == da_expr["result"] == 10.5
+
+    # 2. `sys.exit(0)` -> clean success, explicit `"result": null` serialized
+    exit0_script = tmp_path / "exit0.py"
+    exit0_script.write_text("import sys\nprint('done cleanly')\nsys.exit(0)\n", encoding="utf-8")
+    rpc_exit0 = _run_on_revit_rpc(str(exit0_script))
+    raw_da_exit0, da_exit0 = _run_on_da_runner(str(exit0_script), tmp_path / "e0", return_raw=True)
+    assert rpc_exit0["status"] == da_exit0["status"] == "success"
+    assert "result" in rpc_exit0 and rpc_exit0["result"] is None
+    assert "result" in da_exit0 and da_exit0["result"] is None
+    assert '"result": null' in raw_da_exit0 or '"result":null' in raw_da_exit0
+    assert rpc_exit0["stdout"] == da_exit0["stdout"] == "done cleanly\n"
+
+    # 3. `argparse --help` (raises `SystemExit(0)`) -> clean success with help text on stdout
+    help_script = tmp_path / "cli_help.py"
+    help_script.write_text(
+        "import argparse\n"
+        "p = argparse.ArgumentParser(prog='wall-tool')\n"
+        "p.add_argument('--level')\n"
+        "p.parse_args()\n",
+        encoding="utf-8",
+    )
+    rpc_help = _run_on_revit_rpc(str(help_script), cli_args=["--help"])
+    da_help = _run_on_da_runner(str(help_script), tmp_path / "hlp", cli_args=["--help"])
+    assert rpc_help["status"] == da_help["status"] == "success"
+    assert "--level" in rpc_help["stdout"] and "--level" in da_help["stdout"]
+
+    # 4. Non-zero `sys.exit(2)` -> error envelope (`SystemExit`)
+    exit2_script = tmp_path / "exit2.py"
+    exit2_script.write_text("import sys\nsys.exit(2)\n", encoding="utf-8")
+    rpc_exit2 = _run_on_revit_rpc(str(exit2_script))
+    da_exit2 = _run_on_da_runner(str(exit2_script), tmp_path / "e2")
+    assert rpc_exit2["status"] == da_exit2["status"] == "error"
+    assert rpc_exit2["error_type"] == da_exit2["error_type"] == "SystemExit"

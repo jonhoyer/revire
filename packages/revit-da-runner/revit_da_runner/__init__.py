@@ -1,6 +1,6 @@
 """
 revit-da-runner: Stateless APS Design Automation for Revit Python runner and OmniScript AppBundle.
-Re-exports all public pipeline, auth, OSS, ACC, and DA helpers for both CLI and cloud hosts (`aps-accelerator`).
+Re-exports all public pipeline, auth, OSS, ACC, and DA helpers for both CLI and serverless hosts.
 """
 __version__ = "1.0.0"
 

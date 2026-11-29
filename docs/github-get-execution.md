@@ -1,5 +1,9 @@
 # Idea: GitHub-Backed `GET` Execution for `revit-rpc`
 
+> [!NOTE]
+> **Status: Design Proposal / RFC (Not implemented in v1.0).**
+> `revit-rpc` v1.0 serves only `GET /info` over `GET` and does not implement `GET /run`, `allowed_github_orgs`, `allowed_github_repos`, or `get_confirm`. This document records a candidate design for future discussion.
+
 ## Context & Motivation
 
 Teams collaborating across locations and organizations (e.g., via **Autodesk Construction Cloud (ACC) / Forma** and **Excel Web**) often want clickable links in shared documents that trigger actions in a user's local Revit session—for example, clicking a sheet row in an ACC Excel sheet list to open that `ViewSheet` in Revit.

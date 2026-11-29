@@ -2,31 +2,37 @@
 
 Live HTTP RPC client, server, and CLI for executing plain Python scripts, multi-file packages (`__main__.py`), GitHub repositories, and `pytest` suites directly inside a running Autodesk Revit session (locally, over LAN/VPN/Tailscale, or via SSH port forwarding).
 
-Part of the **[`revire`](https://github.com/fireschnupfen/revire)** monorepo and compliant with the shared **[`SPEC.md`](https://github.com/fireschnupfen/revire/blob/HEAD/SPEC.md)** runtime contract.
+Part of the **[`revire`](https://github.com/fireschnupfen/revire)** monorepo and compliant with the shared **[`SPEC.md`](https://github.com/fireschnupfen/revire/blob/HEAD/SPEC.md)** runtime contract (`Python >= 3.10`).
 
-## Installation & Starting the Server Inside Revit
+## Desktop Setup (Starting the Server Inside Revit)
 
-Install the client/CLI in your Python environment:
-
-```bash
-pip install revit-rpc
-```
-
-To start the background RPC listener (`127.0.0.1:9001`) inside Autodesk Revit, choose either option:
-
-1. **Option 1 — Via [pyRevit](https://github.com/pyrevitlabs/pyRevit) (`startup.py`):**
-   Install `revit-rpc` into pyRevit's CPython environment (or append its location to `sys.path`) and add a `startup.py` script at the root of your pyRevit `.extension` folder:
-   ```python
-   # MyTools.extension/startup.py
-   from revit_rpc import start_background_server
-
-   # safeguard_checker=False assimilates committed Transactions into one Undo step.
-   # Pass True (the default) or a zero-arg callable for read-only rollback mode.
-   start_background_server(__revit__, safeguard_checker=False)
+### Primary Setup — Native `RevitPythonServer` MSI Installer
+1. Ensure a 64-bit **Python >= 3.10** installation is available as `python` on Windows `PATH` (the environment Revit resolves at startup), and install `revit-rpc` into that base environment:
+   ```powershell
+   python -m pip install revit-rpc
+   ```
+2. Download and install the versioned **`RevitPythonServer.msi`** from **[RevitPythonServer Releases](https://github.com/fireschnupfen/RevitPythonServer/releases)**, then launch Autodesk Revit and open a model.
+3. Verify discovery and read the open document's title:
+   ```bash
+   python -m revit_rpc status
+   python -m revit_rpc -c "doc.Title"
    ```
 
-2. **Option 2 — Via [RevitPythonServer](https://github.com/fireschnupfen/RevitPythonServer):**
-   Install the standalone native **[RevitPythonServer](https://github.com/fireschnupfen/RevitPythonServer)** Revit add-in, which bundles an embedded CPython runtime + `revit-rpc` with a Revit ribbon UI and an interactive Transaction Safeguard toggle (no pyRevit required).
+### Alternative Setup — [pyRevit 5](https://github.com/pyrevitlabs/pyRevit) (`startup.py`)
+With a pyRevit CPython `>= 3.10` engine (such as pyRevit 5's CPython 3.12), install `revit-rpc` into that Python environment and add `startup.py` at the root of your `.extension` folder:
+```python
+# MyTools.extension/startup.py
+from revit_rpc import start_background_server
+
+# Defaults to safeguard_checker=True (read-only rollback mode).
+# Pass safeguard_checker=False (or a zero-arg callable) to persist committed Transactions.
+start_background_server(__revit__, safeguard_checker=True)
+```
+
+### Transaction Safeguard & Atomicity
+* **Default Rollback Safeguard:** When `safeguard_checker` is `True` (the default, or when the ribbon Safeguard toggle is **ON** in `RevitPythonServer`), every call runs inside an outer `TransactionGroup` that is rolled back before returning `result`—protecting live models during exploration.
+* **Persisting Changes:** Disarm the Safeguard in the Revit ribbon (or pass `safeguard_checker=False`) so committed `Transaction`s assimilate into a single Revit Undo step.
+* **Atomic Failure Rollback:** Even with the Safeguard off, if a script raises an unhandled exception, returns a non-JSON-serialisable `result`, or leaves a `Transaction` open (`doc.IsModifiable`), the call fails with `RemoteRevitError` and rolls back its `TransactionGroup`.
 
 ## CLI Usage
 
@@ -41,39 +47,75 @@ python -m revit_rpc "https://github.com/owner/repo" --count 5
 # Run an installed CLI module (such as pytest) inside Revit
 python -m revit_rpc -m pytest tests/
 
-# Run inline Python code
-python -m revit_rpc -c "result = doc.Title"
+# Run inline Python code (evaluated as an expression when possible, else statements)
+python -m revit_rpc -c "doc.Title"
+
+# Stage extra pip packages (bare comma shorthand or repeated -d flags for full PEP 508 specs)
+python -m revit_rpc -d openpyxl,pillow my_script.py
+python -m revit_rpc -d "numpy>=1.24,<2.0" -d "pydantic[email]>=2.0" my_script.py
 ```
 
-## Persistent Configuration & Multi-Revit Discovery
+## Persistent Configuration, `bind_host` vs `host`, & Multi-Revit Discovery
 
-* **Persistent & Live-Reloaded Host/Port/Token Configuration** (stored in `%LOCALAPPDATA%\revit-rpc\config.json` on Windows or `~/.config/revit-rpc/config.json` on macOS/Linux, or project-local `.revit-rpc/config.json` with `--local`). Running Revit sessions on the same machine automatically detect global `config.json` changes within ~1 second and hot-rebind their listening host/port/token without restarting Revit:
-  ```bash
-  # Interactive setup prompt
-  python -m revit_rpc --configure
+Configuration is stored in `%LOCALAPPDATA%\revit-rpc\config.json` on Windows or `~/.config/revit-rpc/config.json` on macOS/Linux (or project-local `.revit-rpc/config.json` with `--local`):
 
-  # Set / inspect / reset configuration directly
-  python -m revit_rpc config set host 100.64.1.25
-  python -m revit_rpc config set port 9001
-  python -m revit_rpc config show
-  python -m revit_rpc config reset
-  ```
-* **Multi-Revit Port Auto-Increment & Cross-Machine Autodetect:**
-  When multiple Revit sessions run simultaneously, the server automatically binds the first free port in `9001..9010`. The client probes `GET /info` across `9001..9005` over HTTP (working identically across `localhost`, LAN/Tailscale, and SSH port-forwards `ssh -L 9001:127.0.0.1:9001 -L 9002:127.0.0.1:9002 user@workstation`):
-  ```bash
-  # List all active Revit instances on the target host (port, version, open document, PID)
-  python -m revit_rpc status
+* **`host` (client-only):** Target hostname/IP where `revit-rpc` client commands connect (`REVIT_RPC_HOST`). Changing `host` never changes where a local Revit server listens.
+* **`bind_host` (server-only):** Interface address where the local Revit RPC server binds (`REVIT_RPC_BIND_HOST`, default `127.0.0.1`). **Non-loopback listeners (`0.0.0.0` or LAN/Tailscale IPs) strictly require a configured Bearer `token`** (`REVIT_RPC_TOKEN` or `config set token <secret>`); without a token, the server refuses non-loopback binds and stays on `127.0.0.1`.
+* **`port` & `token` (shared):** Base port (`9001`, auto-incrementing across `9001..9010` when multiple Revit sessions run) and Bearer token. Running Revit sessions detect `config.json` updates within ~1s and hot-reload live.
 
-  # Target a specific open Revit instance by port, Revit version, or document name substring
-  python -m revit_rpc --target 2025 my_script.py
-  python -m revit_rpc --target Hospital my_script.py
-  ```
+```bash
+# Interactive setup prompt
+python -m revit_rpc --configure
+
+# Client connection target vs server bind address (tokens are redacted in CLI output)
+python -m revit_rpc config set host 100.64.1.25
+python -m revit_rpc config set token "<strong-secret>"
+python -m revit_rpc config set bind_host 100.64.1.25
+python -m revit_rpc config show
+python -m revit_rpc config reset
+
+# List active Revit instances across ports 9001..9010 and target by port, version, or document title
+python -m revit_rpc status
+python -m revit_rpc --target 2026 my_script.py
+python -m revit_rpc --target Hospital my_script.py
+```
+
+### Environment Variables
+| Variable | Purpose |
+| :--- | :--- |
+| `REVIT_RPC_HOST` | Client target hostname/IP (default `127.0.0.1`) |
+| `REVIT_RPC_BIND_HOST` | Server bind interface on the Revit machine (default `127.0.0.1`; requires `REVIT_RPC_TOKEN` if non-loopback) |
+| `REVIT_RPC_PORT` | Base TCP port (default `9001`) |
+| `REVIT_RPC_URL` | Full client endpoint URL override (e.g. `http://127.0.0.1:9001`) |
+| `REVIT_RPC_TOKEN` | Bearer token for authentication |
+| `REVIT_RPC_REMOTE` | Set to `1` to force remote file/dependency upload (`POST /stage`) over SSH tunnels |
+| `REVIT_RPC_CONFIG_PATH` | Override path to `config.json` |
+| `REVIT_RPC_CACHE_DIR` | Override server staging cache directory |
+| `GITHUB_TOKEN` / `GH_TOKEN` | Token for fetching private GitHub repositories |
+
+### Python API
+```python
+from revit_rpc import configure, discover_instances, exec_code, run, run_module
+
+# Preferred entry point for .py scripts, package directories, and GitHub URLs
+data = run("count_walls.py", cli_args=["--category", "OST_Walls"])
+
+# Inline expressions or statements
+title = exec_code("doc.Title")
+
+# Run an installed Python module inside Revit (e.g. pytest)
+exit_code = run_module("pytest", cli_args=["tests/"])
+
+# Configure persistent settings or discover running Revit instances
+instances = discover_instances()
+configure(host="127.0.0.1", port=9001)
+```
 
 ## Remote Access via SSH Tunnel
 
-To run `revit-rpc` against a remote Windows Revit machine (over a LAN or VPN) without exposing port `9001` on the network, keep the server bound to `127.0.0.1` and tunnel over SSH:
+To run `revit-rpc` against a remote Windows Revit machine (from macOS, Linux, or Windows) without exposing port `9001` on the network, keep the server bound to `127.0.0.1` and tunnel over SSH:
 
-1. **One-time setup on the Revit machine** (PowerShell as Administrator):
+1. **One-time setup on the Windows Revit machine** (PowerShell as Administrator):
    ```powershell
    Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
    Start-Service sshd
@@ -86,20 +128,24 @@ To run `revit-rpc` against a remote Windows Revit machine (over a LAN or VPN) wi
    ssh -N -L 9001:127.0.0.1:9001 user@<revit-machine-ip>
    ```
 
-3. **Run `revit-rpc` from another terminal on your laptop** with remote staging enabled (so local scripts, `--file` inputs, and dependencies are uploaded over HTTP instead of resolved as local paths):
-   ```powershell
-   $env:REVIT_RPC_REMOTE = "1"
-   python -m revit_rpc status
-   python -m revit_rpc "https://github.com/owner/repo"
-   ```
+3. **Run `revit-rpc` from another terminal on your client machine** with remote staging enabled:
+   * **macOS / Linux (`bash` / `zsh`):**
+     ```bash
+     export REVIT_RPC_REMOTE=1
+     python -m revit_rpc status
+     python -m revit_rpc "https://github.com/owner/repo"
+     ```
+   * **Windows (`PowerShell`):**
+     ```powershell
+     $env:REVIT_RPC_REMOTE = "1"
+     python -m revit_rpc status
+     python -m revit_rpc "https://github.com/owner/repo"
+     ```
    *(Or pass `--remote` on individual commands.)*
 
 ### Shutting Down / Removing SSH on the Revit Machine
 
-To turn off the SSH server on the Revit machine (PowerShell as Administrator):
-
 ```powershell
-# Stop sshd and prevent it from starting on reboot (keeps OpenSSH installed)
 Stop-Service sshd
 Set-Service -Name sshd -StartupType Disabled
 

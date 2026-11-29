@@ -13,7 +13,7 @@ public sealed class ScriptExecutionResult
     [JsonProperty("status")]
     public string Status { get; set; } = "success";
 
-    [JsonProperty("result", NullValueHandling = NullValueHandling.Ignore)]
+    [JsonProperty("result")]
     public object? Result { get; set; }
 
     [JsonProperty("stdout")]
@@ -105,8 +105,33 @@ def _run_omniscript_file(script_path):
     sys.stdout, sys.stderr = stdout_capture, stderr_capture
     sys.argv = [script_path]
 
+    def _validate_and_store_result(ns, out):
+        if 'result' in ns:
+            def _reject_non_json(obj):
+                raise TypeError(
+                    'Cannot return <{}> in `result` - it is not JSON-serialisable. '
+                    'Return plain data instead (e.g. element.Id.Value or a dict/list of primitives).'.format(type(obj).__name__)
+                )
+            json.dumps(ns['result'], default=_reject_non_json)
+            out['result'] = ns['result']
+
+    def _record_exception(exc_obj, out):
+        exc_type, exc_val, exc_tb = sys.exc_info()
+        tb_frames = traceback.extract_tb(exc_tb)
+        user_frames = tb_frames[1:] if len(tb_frames) > 1 else tb_frames
+        formatted_lines = []
+        if user_frames:
+            formatted_lines.append('Traceback (most recent call last):\n')
+            formatted_lines.extend(traceback.format_list(user_frames))
+        formatted_lines.extend(traceback.format_exception_only(exc_type, exc_val))
+        out['status'] = 'error'
+        out['error'] = str(exc_obj)
+        out['error_type'] = exc_type.__name__ if exc_type else 'Exception'
+        out['traceback'] = ''.join(formatted_lines)
+
     payload = {
         'status': 'success',
+        'result': None,
         'stdout': '',
         'stderr': '',
     }
@@ -120,31 +145,18 @@ def _run_omniscript_file(script_path):
             '__file__': script_path,
             '__builtins__': builtins,
         }
-        exec(compile(source, script_path, 'exec'), namespace)
-
-        if 'result' in namespace:
-            def _reject_non_json(obj):
-                raise TypeError(
-                    'Cannot return <{}> in `result` - it is not JSON-serialisable. '
-                    'Return plain data instead (e.g. element.Id.Value or a dict/list of primitives).'.format(type(obj).__name__)
-                )
-            json.dumps(namespace['result'], default=_reject_non_json)
-            payload['result'] = namespace['result']
+        try:
+            exec(compile(source, script_path, 'exec'), namespace)
+            _validate_and_store_result(namespace, payload)
+        except SystemExit as exc:
+            if exc.code not in (None, 0):
+                if not isinstance(exc.code, int):
+                    sys.stderr.write(f'{exc.code}\n')
+                _record_exception(exc, payload)
+            else:
+                _validate_and_store_result(namespace, payload)
     except BaseException as exc:
-        exc_type, exc_val, exc_tb = sys.exc_info()
-        tb_frames = traceback.extract_tb(exc_tb)
-        # Strip the top frame (_run_omniscript_file) so traceback starts at the user's script.py
-        user_frames = tb_frames[1:] if len(tb_frames) > 1 else tb_frames
-        formatted_lines = []
-        if user_frames:
-            formatted_lines.append('Traceback (most recent call last):\n')
-            formatted_lines.extend(traceback.format_list(user_frames))
-        formatted_lines.extend(traceback.format_exception_only(exc_type, exc_val))
-
-        payload['status'] = 'error'
-        payload['error'] = str(exc)
-        payload['error_type'] = exc_type.__name__ if exc_type else 'Exception'
-        payload['traceback'] = ''.join(formatted_lines)
+        _record_exception(exc, payload)
     finally:
         sys.argv = old_argv
         sys.stdout, sys.stderr = old_stdout, old_stderr
@@ -158,6 +170,16 @@ def _run_omniscript_file(script_path):
 
     return json.dumps(payload)
 ";
+
+    private static void AppendDiagnostic(ScriptExecutionResult result, string diagnostic)
+    {
+        result.Warning = string.IsNullOrEmpty(result.Warning)
+            ? diagnostic
+            : $"{result.Warning} | {diagnostic}";
+        result.Stderr = string.IsNullOrEmpty(result.Stderr)
+            ? $"{diagnostic}\n"
+            : $"{result.Stderr.TrimEnd('\r', '\n')}\n{diagnostic}\n";
+    }
 
     public static void Setup(PythonEnvironment environment, string? workingDir = null)
     {
@@ -226,13 +248,26 @@ def _run_omniscript_file(script_path):
         var fullScriptPath = Path.GetFullPath(scriptPath);
         Logger.Info($"Executing Python script: {fullScriptPath}");
 
-        using var tg = new TransactionGroup(doc, "OmniScript Execution");
-        tg.Start();
-
-        ScriptExecutionResult executionResult;
+        var tg = new TransactionGroup(doc, "OmniScript Execution");
+        var executionResult = new ScriptExecutionResult { Status = "error", Error = "Execution did not complete.", ErrorType = "RuntimeError" };
+        bool cleanupAttempted = false;
 
         try
         {
+            var startStatus = tg.Start();
+            if (startStatus != TransactionStatus.Started)
+            {
+                cleanupAttempted = true;
+                var startMsg = $"Failed to start Revit TransactionGroup (status: {startStatus}).";
+                Logger.Error(startMsg);
+                return new ScriptExecutionResult
+                {
+                    Status = "error",
+                    Error = startMsg,
+                    ErrorType = "TransactionError"
+                };
+            }
+
             string jsonPayload;
             using (Py.GIL())
             {
@@ -259,7 +294,7 @@ def _run_omniscript_file(script_path):
             }
 
             executionResult = JsonConvert.DeserializeObject<ScriptExecutionResult>(jsonPayload)
-                              ?? new ScriptExecutionResult { Status = "error", Error = "Failed to deserialize execution result." };
+                              ?? new ScriptExecutionResult { Status = "error", Error = "Failed to deserialize execution result.", ErrorType = "RuntimeError" };
 
             if (!string.IsNullOrWhiteSpace(executionResult.Stdout))
             {
@@ -271,33 +306,105 @@ def _run_omniscript_file(script_path):
                 Logger.Warning($"[Python stderr]{Environment.NewLine}{executionResult.Stderr.TrimEnd()}");
             }
 
-            if (doc.IsModifiable)
+            bool leftOpen = doc.IsModifiable;
+            if (leftOpen)
             {
-                const string openTxMsg = "Script left a Revit Transaction open; rolling back open transaction.";
-                Logger.Warning(openTxMsg);
-                executionResult.Warning = string.IsNullOrEmpty(executionResult.Warning)
-                    ? openTxMsg
-                    : $"{executionResult.Warning} | {openTxMsg}";
-            }
+                cleanupAttempted = true;
+                bool rollbackConfirmed = false;
+                string rbDetail = "";
+                try
+                {
+                    var rbStatus = tg.RollBack();
+                    rollbackConfirmed = rbStatus == TransactionStatus.RolledBack;
+                    if (!rollbackConfirmed)
+                    {
+                        rbDetail = $"status={rbStatus}";
+                    }
+                }
+                catch (Exception rbEx)
+                {
+                    rbDetail = rbEx.Message;
+                }
 
-            if (executionResult.Status == "success" && !doc.IsModifiable)
+                string openTxMsg = rollbackConfirmed
+                    ? "Script left a Revit Transaction open; transaction group rollback was confirmed."
+                    : $"Script left a Revit Transaction open; transaction group rollback could NOT be confirmed ({rbDetail}).";
+                Logger.Error(openTxMsg);
+
+                if (executionResult.Status == "success")
+                {
+                    executionResult.Status = "error";
+                    executionResult.ErrorType = "TransactionError";
+                    executionResult.Error = openTxMsg;
+                }
+                else
+                {
+                    AppendDiagnostic(executionResult, openTxMsg);
+                }
+            }
+            else if (executionResult.Status == "success")
             {
-                tg.Assimilate();
-                Logger.Info("Python script execution finished successfully.");
+                cleanupAttempted = true;
+                try
+                {
+                    var assimStatus = tg.Assimilate();
+                    if (assimStatus != TransactionStatus.Committed)
+                    {
+                        var statusMsg = $"TransactionGroup.Assimilate() returned unexpected status: {assimStatus}.";
+                        Logger.Error(statusMsg);
+                        executionResult.Status = "error";
+                        executionResult.ErrorType = "TransactionError";
+                        executionResult.Error = statusMsg;
+                    }
+                    else
+                    {
+                        Logger.Info("Python script execution finished successfully.");
+                    }
+                }
+                catch (Exception assimEx)
+                {
+                    var assimMsg = $"TransactionGroup.Assimilate() failed: {assimEx.Message}";
+                    Logger.Error(assimMsg, assimEx);
+                    executionResult.Status = "error";
+                    executionResult.ErrorType = assimEx.GetType().Name;
+                    executionResult.Error = assimMsg;
+                    try
+                    {
+                        if (tg.HasStarted())
+                        {
+                            tg.RollBack();
+                        }
+                    }
+                    catch (Exception rbEx)
+                    {
+                        AppendDiagnostic(executionResult, $"Subsequent TransactionGroup.RollBack() also failed: {rbEx.Message}");
+                    }
+                }
             }
             else
             {
-                tg.RollBack();
+                cleanupAttempted = true;
                 Logger.Error($"Python script failed ({executionResult.ErrorType}): {executionResult.Error}{Environment.NewLine}{executionResult.Traceback}");
+                try
+                {
+                    var rbStatus = tg.RollBack();
+                    if (rbStatus != TransactionStatus.RolledBack)
+                    {
+                        var rbMsg = $"TransactionGroup.RollBack() returned unexpected status: {rbStatus}.";
+                        Logger.Warning(rbMsg);
+                        AppendDiagnostic(executionResult, rbMsg);
+                    }
+                }
+                catch (Exception rbEx)
+                {
+                    var rbMsg = $"TransactionGroup.RollBack() failed after script error: {rbEx.Message}";
+                    Logger.Warning(rbMsg, rbEx);
+                    AppendDiagnostic(executionResult, rbMsg);
+                }
             }
         }
         catch (Exception ex)
         {
-            if (tg.HasStarted())
-            {
-                tg.RollBack();
-            }
-
             Logger.Error("Unexpected CLR exception during Python script execution.", ex);
             executionResult = new ScriptExecutionResult
             {
@@ -306,6 +413,47 @@ def _run_omniscript_file(script_path):
                 ErrorType = ex.GetType().Name,
                 Traceback = ex.ToString()
             };
+
+            if (!cleanupAttempted)
+            {
+                try
+                {
+                    if (tg.HasStarted())
+                    {
+                        var rbStatus = tg.RollBack();
+                        if (rbStatus != TransactionStatus.RolledBack)
+                        {
+                            AppendDiagnostic(executionResult, $"TransactionGroup.RollBack() returned unexpected status: {rbStatus}.");
+                        }
+                    }
+                }
+                catch (Exception rbEx)
+                {
+                    AppendDiagnostic(executionResult, $"TransactionGroup.RollBack() failed during host error recovery: {rbEx.Message}");
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                tg.Dispose();
+            }
+            catch (Exception dispEx)
+            {
+                var dispMsg = $"TransactionGroup.Dispose() failed: {dispEx.Message}";
+                Logger.Warning(dispMsg, dispEx);
+                if (executionResult.Status == "success")
+                {
+                    executionResult.Status = "error";
+                    executionResult.ErrorType = dispEx.GetType().Name;
+                    executionResult.Error = dispMsg;
+                }
+                else
+                {
+                    AppendDiagnostic(executionResult, dispMsg);
+                }
+            }
         }
 
         return executionResult;

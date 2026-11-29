@@ -8,6 +8,7 @@ import sys
 import uuid
 
 from revit_wire import RemoteRevitError, normalize_dependency_list, resolve_da_script
+from revit_wire.packaging import split_bare_comma_shorthand
 
 from . import __version__
 from .acc import (
@@ -40,16 +41,16 @@ def _get_downloads_dir():
     return dl if os.path.isdir(dl) else os.getcwd()
 
 
-def resolve_output_model_path(output_path=None):
+def resolve_output_model_path(output_path=None, run_dir=None):
     """Resolve the local destination path for a downloaded `.rvt` model."""
-    downloads_dir = _get_downloads_dir()
+    base_dir = run_dir or _get_downloads_dir()
     if not output_path:
-        return os.path.join(downloads_dir, "output_model.rvt")
+        return os.path.join(base_dir, "output_model.rvt")
     expanded = os.path.expanduser(str(output_path).strip())
     if os.path.isdir(expanded):
         return os.path.abspath(os.path.join(expanded, "output_model.rvt"))
     if not os.path.dirname(expanded):
-        return os.path.join(downloads_dir, expanded)
+        return os.path.join(_get_downloads_dir(), expanded)
     return os.path.abspath(expanded)
 
 
@@ -98,9 +99,10 @@ def execute_pipeline(
     force_cache=False,
     client_id=None,
     client_secret=None,
+    _default_download_to_run_dir=False,
 ):
     """
-    Cloud-safe execution entrypoint for both serverless hosts (`aps-accelerator`) and CLI (`main()`).
+    Cloud-safe execution entrypoint for both serverless hosts and CLI (`main()`).
     Uses content-addressed SHA-256 OSS caching for scripts, local `.rvt` models, extra files, and dependencies.
     """
     cid, csecret = resolve_aps_credentials(client_id, client_secret)
@@ -153,7 +155,6 @@ def execute_pipeline(
     results_object_key = f"runs/{run_id}/results.json"
     output_object_key = f"runs/{run_id}/result.rvt"
 
-    # Content-addressed OSS script upload (`scripts/script-<sha256>.py`)
     script_urn = ensure_oss_script_cached(
         token_2legged,
         bucket_key,
@@ -193,7 +194,6 @@ def execute_pipeline(
         if not os.path.isfile(local_model_path):
             raise FileNotFoundError(f"Local Revit model not found: '{model}'")
         token_3legged = None
-        # Content-addressed OSS model upload (`models/<sha256>/<filename>`)
         input_urn, _, _ = ensure_oss_file_cached(
             token_2legged,
             bucket_key,
@@ -220,7 +220,17 @@ def execute_pipeline(
         )
 
     downloads_dir = _get_downloads_dir()
-    report_path = os.path.join(downloads_dir, "workitem_report.txt") if save_local_artifacts else None
+    run_artifacts_dir = None
+    if save_local_artifacts or (_default_download_to_run_dir and download_result and not output_path):
+        run_artifacts_dir = os.path.join(downloads_dir, f"revit-da-{run_id}")
+        os.makedirs(run_artifacts_dir, exist_ok=True)
+        print(f"   Local run directory: {run_artifacts_dir}")
+
+    report_path = (
+        os.path.join(run_artifacts_dir, "workitem_report.txt")
+        if (save_local_artifacts and run_artifacts_dir)
+        else None
+    )
 
     wi_info = run_workitem(
         token_2legged=token_2legged,
@@ -251,8 +261,8 @@ def execute_pipeline(
         }
 
     print("7. Downloading structured results.json...")
-    if save_local_artifacts:
-        results_json_path = os.path.join(downloads_dir, "results.json")
+    if save_local_artifacts and run_artifacts_dir:
+        results_json_path = os.path.join(run_artifacts_dir, "results.json")
         raw_results = download_from_oss(token_2legged, bucket_key, results_object_key, results_json_path)
     else:
         raw_results = download_bytes_from_oss(token_2legged, bucket_key, results_object_key)
@@ -262,17 +272,21 @@ def execute_pipeline(
     resolved_output_path = None
     if results.get("status") != "error" and execution_options.get("saveResultFile", True):
         result_download_url = get_signed_s3_download_url(token_2legged, bucket_key, output_object_key)
-        if output_path:
-            resolved_output_path = resolve_output_model_path(output_path)
+        target_out = output_path
+        if not target_out and _default_download_to_run_dir and run_artifacts_dir:
+            target_out = os.path.join(run_artifacts_dir, "output_model.rvt")
+        if target_out:
+            resolved_output_path = resolve_output_model_path(target_out, run_dir=run_artifacts_dir)
             parent_dir = os.path.dirname(resolved_output_path)
             if parent_dir:
                 os.makedirs(parent_dir, exist_ok=True)
-            print("8. Downloading modified Revit model...")
+            print(f"8. Downloading modified Revit model to '{resolved_output_path}'...")
             download_from_oss(token_2legged, bucket_key, output_object_key, resolved_output_path)
 
     return {
         "status": results.get("status", "success"),
         "runId": run_id,
+        "runDirectory": run_artifacts_dir,
         "workitemId": wi_info["workitemId"],
         "workitemStatus": wi_info["status"],
         "reportUrl": wi_info.get("reportUrl"),
@@ -303,7 +317,7 @@ def main(
     force_cache=False,
 ):
     """Run a Python script/package/GitHub repo against a local `.rvt` or ACC Cloud Model on APS Design Automation."""
-    resolved_out = resolve_output_model_path(output_path) if download_result else None
+    explicit_out = resolve_output_model_path(output_path) if (download_result and output_path) else None
     summary = execute_pipeline(
         script=script,
         model=model,
@@ -311,13 +325,14 @@ def main(
         dependencies=dependencies,
         sync_with_central=sync_with_central,
         download_result=download_result,
-        output_path=resolved_out,
+        output_path=explicit_out,
         update_bundle=update_bundle,
         wait=True,
         save_local_artifacts=True,
         github_token=github_token,
         cli_args=cli_args,
         force_cache=force_cache,
+        _default_download_to_run_dir=bool(download_result and not output_path),
     )
 
     if summary.get("stdout"):
@@ -346,6 +361,9 @@ def main(
 
     if summary.get("syncedWithCentral"):
         print("   Changes were synchronized directly back to the central Cloud Model in ACC/Docs.")
+
+    if summary.get("localOutputPath"):
+        print(f"   Output Revit model: {summary['localOutputPath']}")
 
     print("\nDone! End-to-end Design Automation pipeline succeeded.")
     return summary.get("result")
@@ -381,6 +399,7 @@ def cli_main(argv=None):
     parser.add_argument(
         "-e",
         "--extra-files",
+        action="append",
         nargs="+",
         help="Optional extra input files (URLs, local paths, or name=url_or_path).",
     )
@@ -389,8 +408,9 @@ def cli_main(argv=None):
         "--deps",
         "--dependencies",
         dest="dependencies",
+        action="append",
         nargs="+",
-        help="Optional pip packages to install (e.g. pandas openpyxl).",
+        help="Optional pip packages to install (bare comma shorthand or separate args).",
     )
     parser.add_argument(
         "--sync",
@@ -412,7 +432,7 @@ def cli_main(argv=None):
         "-o",
         "--output",
         default=None,
-        help="Local file path for downloaded .rvt model (default: <Downloads>/output_model.rvt).",
+        help="Local file path for downloaded .rvt model (default: <Downloads>/revit-da-<run_id>/output_model.rvt).",
     )
     parser.add_argument(
         "--update-bundle",
@@ -434,7 +454,7 @@ def cli_main(argv=None):
     parser.add_argument(
         "--sync-token",
         action="store_true",
-        help="Authenticate 3-legged OAuth in browser and sync token to persistent cloud storage.",
+        help="Authenticate 3-legged OAuth in browser and sync refresh token to persistent cloud storage.",
     )
     parser.add_argument(
         "--cancel",
@@ -455,13 +475,26 @@ def cli_main(argv=None):
         return
 
     if args.sync_token:
-        cid, csecret = resolve_aps_credentials()
-        tok_2lo = get_access_token(cid, csecret)
-        get_3legged_token(cid, csecret, token_2legged=tok_2lo, headless=False)
+        try:
+            cid, csecret = resolve_aps_credentials()
+            tok_2lo = get_access_token(cid, csecret)
+            get_3legged_token(
+                cid,
+                csecret,
+                token_2legged=tok_2lo,
+                headless=False,
+                sync_to_cloud=True,
+            )
+        except Exception as e:
+            print(f"Error syncing 3-legged OAuth token: {e}", file=sys.stderr)
+            sys.exit(1)
         print(
             f"\n3-legged OAuth token is valid and synced to persistent cloud bucket '{get_state_bucket_key(cid)}/{TOKEN_CACHE_OBJECT_KEY}'."
         )
         return
+
+    if args.output is not None and args.download_result is False:
+        parser.error("Cannot combine -o/--output with --no-download.")
 
     if not args.script or not args.model:
         parser.error("Both --script (-s) and --model (-m) are required to run the pipeline.")
@@ -469,21 +502,34 @@ def cli_main(argv=None):
     parsed_extra = None
     if args.extra_files:
         parsed_extra = []
-        for item in args.extra_files:
-            if "=" in item and not item.startswith(("http://", "https://", "urn:")):
-                k, v = item.split("=", 1)
-                parsed_extra.append({k.strip(): v.strip()})
-            else:
-                parsed_extra.append(item)
+        for group in args.extra_files:
+            for item in group:
+                if "=" in item and not item.startswith(("http://", "https://", "urn:")):
+                    k, v = item.split("=", 1)
+                    parsed_extra.append({k.strip(): v.strip()})
+                else:
+                    parsed_extra.append(item)
 
-    download_flag = (not args.sync_with_central) if args.download_result is None else args.download_result
+    parsed_deps = None
+    if args.dependencies:
+        parsed_deps = []
+        for group in args.dependencies:
+            for item in group:
+                parsed_deps.extend(split_bare_comma_shorthand(item))
+
+    if args.download_result is not None:
+        download_flag = args.download_result
+    elif args.output is not None:
+        download_flag = True
+    else:
+        download_flag = not args.sync_with_central
 
     try:
         res = main(
             script=args.script,
             model=args.model,
             extra_files=parsed_extra,
-            dependencies=args.dependencies,
+            dependencies=parsed_deps,
             sync_with_central=args.sync_with_central,
             download_result=download_flag,
             output_path=args.output,
@@ -500,4 +546,3 @@ def cli_main(argv=None):
 
 if __name__ == "__main__":
     cli_main()
-

@@ -132,9 +132,10 @@ def purge_user_modules():
     to_purge = []
     for name in [n for n in sys.modules if n not in _STARTUP_MODULES]:
         if (
-            name in ("revit_rpc", "revit_wire")
+            name in ("revit_rpc", "revit_wire", "revit_da_runner")
             or name.startswith("revit_rpc.")
             or name.startswith("revit_wire.")
+            or name.startswith("revit_da_runner.")
         ):
             continue
         module = sys.modules.get(name)

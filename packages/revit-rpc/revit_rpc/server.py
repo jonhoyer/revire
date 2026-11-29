@@ -1,5 +1,6 @@
 import base64
 import builtins
+import hmac
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from revit_wire.packaging import compute_file_sha256, get_local_runtime_info, sa
 from revit_wire.protocol import make_error_response as _wire_make_error, reject_non_json
 
 from . import REVIT_API_AVAILABLE, ExternalEvent, IExternalEventHandler
-from .loading import purge_user_modules, register_paths, run_as_main, run_named_module
+from .loading import register_paths, run_as_main, run_named_module
 from .safeguard import run_guarded
 from .utils import _get_clean_traceback, ensure_valid_std_streams
 
@@ -29,6 +30,7 @@ DEFAULT_PORT_SCAN_COUNT = 10
 CONFIG_WATCH_INTERVAL = 1.0
 
 _queue = queue.Queue()
+_startup_lock = threading.Lock()
 
 _bridge_handler = None
 _bridge_event = None
@@ -37,6 +39,8 @@ _events_registered = False
 _httpd = None
 _active_port = None
 _server_token = None
+_last_startup_error = None
+_in_flight_startup = None
 _stop_server = threading.Event()
 _host_metadata = {
     "version": None,
@@ -71,6 +75,43 @@ def _get_global_config_stat_and_data(prev_sig=None, prev_cfg=None):
         return None, {}
 
 
+def _get_effective_server_token(cfg=None):
+    """Resolve the active server Bearer token from `_server_token`, `REVIT_RPC_TOKEN`, or `cfg['token']`."""
+    cfg_tok = cfg.get("token") if isinstance(cfg, dict) else None
+    raw = _server_token or os.environ.get("REVIT_RPC_TOKEN") or cfg_tok or ""
+    tok = str(raw).strip()
+    return tok or None
+
+
+def _resolve_server_bind_config(host=None, port=None, cfg=None):
+    """
+    Resolve desired server `(bind_host, port)`.
+    Uses explicit `host=`, `REVIT_RPC_BIND_HOST`, `cfg['bind_host']`, then `127.0.0.1`.
+    Never reads client-side `REVIT_RPC_HOST` or `cfg['host']`.
+    """
+    if cfg is None:
+        _, cfg = _get_global_config_stat_and_data()
+
+    h = host or os.environ.get("REVIT_RPC_BIND_HOST") or cfg.get("bind_host") or HOST
+    raw_port = port or os.environ.get("REVIT_RPC_PORT") or cfg.get("port") or PORT
+    return str(h).strip(), int(raw_port)
+
+
+def _resolve_effective_bind_target(host=None, port=None, cfg=None):
+    """
+    Apply mandatory non-loopback authentication policy:
+    if the desired bind address is non-loopback and no Bearer token is configured,
+    downgrade to `127.0.0.1` and report the rejected address.
+    Returns `(effective_host, effective_port, rejected_unauth_host)`.
+    """
+    if cfg is None:
+        _, cfg = _get_global_config_stat_and_data()
+    desired_host, desired_port = _resolve_server_bind_config(host=host, port=port, cfg=cfg)
+    if not _is_loopback_bind_host(desired_host) and not _get_effective_server_token(cfg):
+        return "127.0.0.1", desired_port, desired_host
+    return desired_host, desired_port, None
+
+
 class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that prevents duplicate port binding on Windows and hot-reloads global `config.json`."""
 
@@ -80,7 +121,7 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
         self._watch_config = False
         self._explicit_host = None
         self._explicit_port = None
-        self._configured_target = None
+        self._effective_target = None
         self._config_sig = None
         self._config_data = None
         self._last_config_check = 0.0
@@ -97,6 +138,13 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
                 pass
         return super().server_bind()
 
+    def _trigger_rebind(self):
+        if not self._watch_config or self._rebind_requested or self._shutdown_triggered:
+            return
+        self._rebind_requested = True
+        self._shutdown_triggered = True
+        threading.Thread(target=self.shutdown, daemon=True).start()
+
     def _check_config_reload(self):
         sig, cfg = _get_global_config_stat_and_data(self._config_sig, self._config_data)
         if sig == self._config_sig and self._config_data is not None:
@@ -105,15 +153,27 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
         self._config_data = cfg
         if not self._watch_config or self._rebind_requested or self._shutdown_triggered:
             return
-        desired_target = _resolve_server_bind_config(
+
+        eff_host, eff_port, rejected = _resolve_effective_bind_target(
             host=self._explicit_host,
             port=self._explicit_port,
             cfg=cfg,
         )
-        if self._configured_target is not None and desired_target != self._configured_target:
-            self._rebind_requested = True
-            self._shutdown_triggered = True
-            threading.Thread(target=self.shutdown, daemon=True).start()
+        if rejected is not None:
+            print(
+                f"ERROR: Refusing to bind Revit RPC server on non-loopback address {rejected} "
+                "without a Bearer token; using 127.0.0.1 instead.",
+                file=sys.stderr,
+            )
+
+        desired_effective = (eff_host, eff_port)
+        actual_bound_host = str(self.server_address[0])
+        # Trigger rebind if effective target changed OR if currently on non-loopback without a token
+        if (
+            (self._effective_target is not None and desired_effective != self._effective_target)
+            or (not _is_loopback_bind_host(actual_bound_host) and not _get_effective_server_token(cfg))
+        ):
+            self._trigger_rebind()
 
     def service_actions(self):
         super().service_actions()
@@ -215,6 +275,7 @@ def _run_code(code):
 
     if is_expr:
         return eval(compiled, _interactive_namespace)
+    _interactive_namespace.pop("result", None)
     exec(compiled, _interactive_namespace)
     return _interactive_namespace.get("result")
 
@@ -296,6 +357,27 @@ class _Job:
         self.done = threading.Event()
         self.events = queue.Queue()
         self.response = None
+        self._state_lock = threading.Lock()
+        self._state = "queued"  # "queued" -> "running" | "cancelled"
+
+    def try_start(self):
+        """Atomically transition from `'queued'` to `'running'`. Returns False if cancelled."""
+        with self._state_lock:
+            if self._state != "queued":
+                return False
+            self._state = "running"
+            return True
+
+    def try_cancel(self, reason="Timed out waiting in queue before Revit started execution; job cancelled."):
+        """Atomically cancel a still-queued job before execution starts. Returns True if cancelled."""
+        with self._state_lock:
+            if self._state != "queued":
+                return False
+            self._state = "cancelled"
+            self.response = _make_error_response(TimeoutError(reason))
+            self.done.set()
+            self.events.put({"event": "done", "response": self.response})
+            return True
 
 
 _PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP")
@@ -335,14 +417,16 @@ def _execute_job(job, uiapp):
             if job.paths:
                 register_paths(job.paths)
             if job.module is not None:
-                return run_named_module(job.module, cli_args=job.cli_args, cwd=job.cwd)
-            if job.code is not None:
-                return _run_code(job.code)
-            return run_as_main(job.file, argv=job.argv, cwd=job.cwd)
+                res = run_named_module(job.module, cli_args=job.cli_args, cwd=job.cwd)
+            elif job.code is not None:
+                res = _run_code(job.code)
+            else:
+                res = run_as_main(job.file, argv=job.argv, cwd=job.cwd)
+            json.dumps(res, default=_reject_non_json)
+            return res
 
         with _SanitizedPythonEnv():
             result, warning = run_guarded(doc, uiapp, call)
-        json.dumps(result, default=_reject_non_json)
 
         response = {
             "status": "success",
@@ -366,7 +450,9 @@ def _execute_job(job, uiapp):
 
 
 def _run_job(job, uiapp):
-    """Run a job to completion. Never raises - nothing may escape into Revit's ExternalEvent."""
+    """Run a job to completion unless already cancelled while queued. Never raises."""
+    if not job.try_start():
+        return
     try:
         job.response = _execute_job(job, uiapp)
     except BaseException as e:
@@ -406,7 +492,15 @@ def _dispatch(
             return job
         if job.done.wait(timeout=timeout):
             return job.response
-        return _make_error_response(TimeoutError("Timed out waiting for Revit's main thread"))
+        if job.try_cancel():
+            return job.response
+        if job.done.wait(timeout=0.01) and job.response is not None:
+            return job.response
+        return _make_error_response(
+            TimeoutError(
+                "Timed out waiting for Revit execution after the job already started; final outcome is unknown."
+            )
+        )
 
     if stream:
         threading.Thread(target=_run_job, args=(job, None), daemon=True).start()
@@ -568,16 +662,36 @@ class _RPCHandler(BaseHTTPRequestHandler):
                 pass
 
     def _check_auth_status(self):
-        """Return `(authorized, used_token)`."""
-        srv_cfg = getattr(self.server, "_config_data", None)
-        if srv_cfg is None:
-            _, srv_cfg = _get_global_config_stat_and_data()
-        cfg_token = srv_cfg.get("token") if isinstance(srv_cfg, dict) else None
-        expected = _server_token or os.environ.get("REVIT_RPC_TOKEN") or cfg_token
+        """
+        Return `(authorized, used_token)`.
+        Re-stats `config.json` on each check so token edits/removals take effect immediately,
+        and strictly rejects unauthenticated requests on non-loopback sockets even if the
+        effective token was removed or fallback rebind failed.
+        """
+        prev_sig = getattr(self.server, "_auth_config_sig", None)
+        prev_cfg = getattr(self.server, "_auth_config_data", None)
+        sig, srv_cfg = _get_global_config_stat_and_data(prev_sig, prev_cfg)
+        self.server._auth_config_sig = sig
+        self.server._auth_config_data = srv_cfg
+
+        srv_addr = getattr(self.server, "server_address", ("127.0.0.1", PORT))
+        bound_host = str(srv_addr[0]) if isinstance(srv_addr, tuple) else "127.0.0.1"
+        bound_port = int(srv_addr[1]) if isinstance(srv_addr, tuple) and len(srv_addr) > 1 else PORT
+        expected = _get_effective_server_token(srv_cfg)
+
         if not expected:
+            if not _is_loopback_bind_host(bound_host):
+                if (
+                    hasattr(self.server, "_trigger_rebind")
+                    and getattr(self.server, "_effective_target", None) != ("127.0.0.1", bound_port)
+                ):
+                    self.server._trigger_rebind()
+                return False, False
             return True, False
+
         auth_header = self.headers.get("Authorization") or ""
-        if auth_header == f"Bearer {expected}":
+        expected_header = f"Bearer {expected}"
+        if hmac.compare_digest(auth_header.encode("utf-8"), expected_header.encode("utf-8")):
             return True, True
         return False, False
 
@@ -603,7 +717,7 @@ class _RPCHandler(BaseHTTPRequestHandler):
             )
             return False
 
-        # 2. Enforce Bearer token authentication when configured
+        # 2. Enforce Bearer token authentication (mandatory on all non-loopback sockets)
         auth_ok, used_token = self._check_auth_status()
         if not auth_ok:
             self._drain_body()
@@ -657,35 +771,44 @@ class _RPCHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         start_time = time.monotonic()
-        while True:
-            remaining = None
-            if timeout is not None:
-                elapsed = time.monotonic() - start_time
-                remaining = max(0.0, float(timeout) - elapsed)
-                if remaining <= 0.0:
-                    err_resp = _make_error_response(
-                        TimeoutError("Timed out waiting for Revit execution to complete")
-                    )
-                    line = json.dumps({"event": "done", "response": err_resp}) + "\n"
+        try:
+            while True:
+                remaining = None
+                if timeout is not None:
+                    elapsed = time.monotonic() - start_time
+                    remaining = max(0.0, float(timeout) - elapsed)
+                    if remaining <= 0.0:
+                        if job.try_cancel():
+                            err_resp = job.response
+                        elif job.done.is_set() and job.response is not None:
+                            err_resp = job.response
+                        else:
+                            err_resp = _make_error_response(
+                                TimeoutError(
+                                    "Timed out waiting for Revit execution after the job already started; final outcome is unknown."
+                                )
+                            )
+                        line = json.dumps({"event": "done", "response": err_resp}) + "\n"
+                        self.wfile.write(line.encode("utf-8"))
+                        self.wfile.flush()
+                        break
+
+                wait_slice = 15.0 if remaining is None else min(15.0, remaining)
+                try:
+                    evt = job.events.get(timeout=wait_slice)
+                    line = json.dumps(evt) + "\n"
                     self.wfile.write(line.encode("utf-8"))
                     self.wfile.flush()
-                    break
-
-            wait_slice = 15.0 if remaining is None else min(15.0, remaining)
-            try:
-                evt = job.events.get(timeout=wait_slice)
-                line = json.dumps(evt) + "\n"
-                self.wfile.write(line.encode("utf-8"))
-                self.wfile.flush()
-                if evt.get("event") == "done":
-                    break
-            except queue.Empty:
-                if timeout is not None and (time.monotonic() - start_time) >= float(timeout):
-                    continue
-                # Emit heartbeat ping to keep SSH/HTTP tunnels alive during quiet stretches
-                ping_line = json.dumps({"event": "ping"}) + "\n"
-                self.wfile.write(ping_line.encode("utf-8"))
-                self.wfile.flush()
+                    if evt.get("event") == "done":
+                        break
+                except queue.Empty:
+                    if timeout is not None and (time.monotonic() - start_time) >= float(timeout):
+                        continue
+                    ping_line = json.dumps({"event": "ping"}) + "\n"
+                    self.wfile.write(ping_line.encode("utf-8"))
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            job.try_cancel("Streaming client disconnected before Revit started execution; job cancelled.")
 
     def do_POST(self):
         if not self._check_request_guards(require_json_post=True):
@@ -758,50 +881,43 @@ def _cleanup_server(sender=None, args=None):
     """Gracefully shut down the server and dispose Revit handles when Revit closes."""
     global _httpd, _bridge_event, _active_port, _bound_uiapp, _events_registered
 
-    _stop_server.set()
-    if _httpd is not None:
-        try:
-            _httpd.shutdown()
-            _httpd.server_close()
-        except Exception:
-            pass
-        _httpd = None
-    _active_port = None
+    with _startup_lock:
+        _stop_server.set()
+        if _httpd is not None:
+            try:
+                _httpd.shutdown()
+                _httpd.server_close()
+            except Exception:
+                pass
+            _httpd = None
+        _active_port = None
 
-    if _bound_uiapp is not None and _events_registered:
-        from . import safeguard
+        if _bound_uiapp is not None and _events_registered:
+            from . import safeguard
 
-        app = getattr(_bound_uiapp, "Application", None)
-        for target_obj, attr, handler in (
-            (_bound_uiapp, "ViewActivated", _on_ui_state_changed),
-            (app, "DocumentOpened", _on_ui_state_changed),
-            (app, "DocumentClosed", _on_ui_state_changed),
-            (app, "FailuresProcessing", safeguard._on_failures_processing),
-        ):
-            if target_obj is not None:
-                try:
-                    ev = getattr(target_obj, attr)
-                    ev -= handler
-                except Exception:
-                    pass
-        _events_registered = False
-    _bound_uiapp = None
+            app = getattr(_bound_uiapp, "Application", None)
+            for target_obj, attr, handler in (
+                (_stop_uiapp_ref := _bound_uiapp, "ApplicationClosing", _cleanup_server),
+                (_bound_uiapp, "ViewActivated", _on_ui_state_changed),
+                (app, "DocumentOpened", _on_ui_state_changed),
+                (app, "DocumentClosed", _on_ui_state_changed),
+                (app, "FailuresProcessing", safeguard._on_failures_processing),
+            ):
+                if target_obj is not None:
+                    try:
+                        ev = getattr(target_obj, attr)
+                        ev -= handler
+                    except Exception:
+                        pass
+            _events_registered = False
+        _bound_uiapp = None
 
-    if _bridge_event is not None:
-        try:
-            _bridge_event.Dispose()
-        except Exception:
-            pass
-        _bridge_event = None
-
-
-def _resolve_server_bind_config(host=None, port=None, cfg=None):
-    if cfg is None:
-        _, cfg = _get_global_config_stat_and_data()
-
-    h = host or os.environ.get("REVIT_RPC_HOST") or cfg.get("host") or HOST
-    raw_port = port or os.environ.get("REVIT_RPC_PORT") or cfg.get("port") or PORT
-    return str(h), int(raw_port)
+        if _bridge_event is not None:
+            try:
+                _bridge_event.Dispose()
+            except Exception:
+                pass
+            _bridge_event = None
 
 
 def _bind_http_server(host=None, port=None, auto_increment=True, max_port_tries=DEFAULT_PORT_SCAN_COUNT):
@@ -827,26 +943,53 @@ def _serve(
     max_port_tries=DEFAULT_PORT_SCAN_COUNT,
     stop_event=None,
     poll_interval=0.5,
+    ready_event=None,
+    startup_state=None,
 ):
-    global _httpd, _active_port
+    global _httpd, _active_port, _last_startup_error
     sig, cfg = _get_global_config_stat_and_data()
-    configured_target = _resolve_server_bind_config(host=host, port=port, cfg=cfg)
+    eff_host, eff_port, rejected = _resolve_effective_bind_target(host=host, port=port, cfg=cfg)
+    if rejected is not None:
+        print(
+            f"ERROR: Refusing to bind Revit RPC server on non-loopback address {rejected} "
+            "without a Bearer token; falling back to 127.0.0.1. "
+            "Set a token via 'python -m revit_rpc config set token <secret>' first.",
+            file=sys.stderr,
+        )
 
+    effective_target = (eff_host, eff_port)
     try:
         httpd, bound_host, bound_port = _bind_http_server(
-            host=configured_target[0],
-            port=configured_target[1],
+            host=eff_host,
+            port=eff_port,
             auto_increment=auto_increment,
             max_port_tries=max_port_tries,
         )
-    except BaseException:
+    except BaseException as exc:
+        _last_startup_error = exc
+        print(
+            f"ERROR: Failed to bind Revit RPC server on {eff_host}:{eff_port}: {exc}",
+            file=sys.stderr,
+        )
+        if startup_state is not None:
+            startup_state["error"] = exc
+        if ready_event is not None:
+            ready_event.set()
         return
+
+    _last_startup_error = None
+    _httpd = httpd
+    _active_port = bound_port
+    if startup_state is not None:
+        startup_state["ok"] = True
+    if ready_event is not None:
+        ready_event.set()
 
     while True:
         httpd._watch_config = True
         httpd._explicit_host = host
         httpd._explicit_port = port
-        httpd._configured_target = configured_target
+        httpd._effective_target = effective_target
         httpd._config_sig = sig
         httpd._config_data = cfg
         httpd._stop_event = stop_event
@@ -855,20 +998,11 @@ def _serve(
         _httpd = httpd
         _active_port = bound_port
         print("Revit RPC server listening on {}:{}...".format(bound_host, bound_port))
-        if not _is_loopback_bind_host(bound_host) and not (
-            _server_token or os.environ.get("REVIT_RPC_TOKEN") or cfg.get("token")
-        ):
-            print(
-                "WARNING: Revit RPC server is listening on non-loopback address {}:{} without a Bearer token. "
-                "Consider setting one via 'python -m revit_rpc config set token <secret>'.".format(
-                    bound_host, bound_port
-                ),
-                file=sys.stderr,
-            )
 
         try:
             httpd.serve_forever(poll_interval=poll_interval)
-        except BaseException:
+        except BaseException as exc:
+            print(f"ERROR: Revit RPC server loop stopped unexpectedly: {exc}", file=sys.stderr)
             try:
                 httpd.server_close()
             except Exception:
@@ -888,34 +1022,61 @@ def _serve(
             break
 
         sig, cfg = _get_global_config_stat_and_data()
-        desired_target = _resolve_server_bind_config(host=host, port=port, cfg=cfg)
+        next_host, next_port, rejected = _resolve_effective_bind_target(host=host, port=port, cfg=cfg)
+        if rejected is not None:
+            print(
+                f"ERROR: Refusing to bind Revit RPC server on non-loopback address {rejected} "
+                "without a Bearer token; falling back to 127.0.0.1.",
+                file=sys.stderr,
+            )
+        desired_effective = (next_host, next_port)
         try:
             new_httpd, new_bound_host, new_bound_port = _bind_http_server(
-                host=desired_target[0],
-                port=desired_target[1],
+                host=next_host,
+                port=next_port,
                 auto_increment=auto_increment,
                 max_port_tries=max_port_tries,
             )
             httpd = new_httpd
             bound_host = new_bound_host
             bound_port = new_bound_port
-            configured_target = desired_target
+            effective_target = desired_effective
         except OSError as exc:
-            print(
-                "WARNING: Failed to rebind Revit RPC server to {}:{} ({}); keeping {}:{}.".format(
-                    desired_target[0], desired_target[1], exc, bound_host, bound_port
-                ),
-                file=sys.stderr,
+            need_loopback_fallback = (
+                not _is_loopback_bind_host(bound_host) and not _get_effective_server_token(cfg)
             )
-            try:
-                httpd, bound_host, bound_port = _bind_http_server(
-                    host=bound_host,
-                    port=bound_port,
-                    auto_increment=auto_increment,
-                    max_port_tries=max_port_tries,
+            fallback_candidates = (
+                [("127.0.0.1", bound_port), (bound_host, bound_port)]
+                if need_loopback_fallback
+                else [(bound_host, bound_port)]
+            )
+            recovered = False
+            for fb_host, fb_port in fallback_candidates:
+                if (fb_host, fb_port) == (next_host, next_port):
+                    continue
+                print(
+                    "WARNING: Failed to rebind Revit RPC server to {}:{} ({}); recovering on {}:{}.".format(
+                        next_host, next_port, exc, fb_host, fb_port
+                    ),
+                    file=sys.stderr,
                 )
-                configured_target = desired_target
-            except OSError:
+                try:
+                    httpd, bound_host, bound_port = _bind_http_server(
+                        host=fb_host,
+                        port=fb_port,
+                        auto_increment=auto_increment,
+                        max_port_tries=max_port_tries,
+                    )
+                    effective_target = desired_effective
+                    recovered = True
+                    break
+                except OSError as fallback_exc:
+                    exc = fallback_exc
+            if not recovered:
+                print(
+                    f"ERROR: Fallback rebind after {next_host}:{next_port} also failed: {exc}",
+                    file=sys.stderr,
+                )
                 if _httpd is httpd:
                     _httpd = None
                     _active_port = None
@@ -933,52 +1094,82 @@ def start_background_server(
     """
     Start the RPC server on a background thread inside Revit.
 
-    `safeguard_checker` may be a zero-argument callable returning a `bool` or a static `bool`:
-      - `None` or `True`: safeguard ON (rolls back all transactions after each call).
-      - `False`: safeguard OFF (assimilates committed transactions into a single Undo step).
+    Synchronizes concurrent startup calls so only one listener and one set of Revit
+    event subscriptions are created, and waits for initial socket binding so bind
+    failures return `False` (logged to `sys.stderr`) and allow a subsequent retry.
     """
-    global _bridge_handler, _bridge_event, _server_token, _bound_uiapp, _events_registered
+    global _bridge_handler, _bridge_event, _server_token, _bound_uiapp, _events_registered, _in_flight_startup
     if not REVIT_API_AVAILABLE or not uiapp:
         return False
 
-    _stop_server.clear()
-    _bound_uiapp = uiapp
-    if token is not None:
-        _server_token = token
-
-    _update_host_metadata(uiapp)
-
     from . import safeguard
 
-    safeguard.set_checker(safeguard_checker)
+    existing_startup = None
+    with _startup_lock:
+        if token is not None:
+            _server_token = token
+        if safeguard_checker is not None or (_httpd is None and _in_flight_startup is None):
+            safeguard.set_checker(safeguard_checker)
 
-    if _bridge_event is None:
-        _bridge_handler = RevitExecutionHandler()
-        _bridge_event = ExternalEvent.Create(_bridge_handler)
+        if _httpd is not None and not _stop_server.is_set():
+            return True
 
-    if not _events_registered:
-        try:
-            uiapp.ApplicationClosing += _cleanup_server
-        except Exception:
-            pass
-        app = getattr(uiapp, "Application", None)
-        for target_obj, attr, handler in (
-            (uiapp, "ViewActivated", _on_ui_state_changed),
-            (app, "DocumentOpened", _on_ui_state_changed),
-            (app, "DocumentClosed", _on_ui_state_changed),
-            (app, "FailuresProcessing", safeguard._on_failures_processing),
-        ):
-            if target_obj is not None:
+        if _in_flight_startup is not None:
+            existing_startup = _in_flight_startup
+        else:
+            _stop_server.clear()
+            _bound_uiapp = uiapp
+            _update_host_metadata(uiapp)
+
+            if _bridge_event is None:
+                _bridge_handler = RevitExecutionHandler()
+                _bridge_event = ExternalEvent.Create(_bridge_handler)
+
+            if not _events_registered:
                 try:
-                    ev = getattr(target_obj, attr)
-                    ev += handler
+                    uiapp.ApplicationClosing += _cleanup_server
                 except Exception:
                     pass
-        _events_registered = True
+                app = getattr(uiapp, "Application", None)
+                for target_obj, attr, handler in (
+                    (uiapp, "ViewActivated", _on_ui_state_changed),
+                    (app, "DocumentOpened", _on_ui_state_changed),
+                    (app, "DocumentClosed", _on_ui_state_changed),
+                    (app, "FailuresProcessing", safeguard._on_failures_processing),
+                ):
+                    if target_obj is not None:
+                        try:
+                            ev = getattr(target_obj, attr)
+                            ev += handler
+                        except Exception:
+                            pass
+                _events_registered = True
 
-    threading.Thread(
-        target=_serve,
-        args=(host, port, auto_increment),
-        daemon=True,
-    ).start()
-    return True
+            ready_evt = threading.Event()
+            startup_state = {"ok": False, "error": None, "ready": ready_evt}
+            _in_flight_startup = startup_state
+
+            def _run_serve_with_state():
+                global _in_flight_startup
+                try:
+                    _serve(
+                        host=host,
+                        port=port,
+                        auto_increment=auto_increment,
+                        ready_event=ready_evt,
+                        startup_state=startup_state,
+                    )
+                finally:
+                    with _startup_lock:
+                        if _in_flight_startup is startup_state:
+                            _in_flight_startup = None
+                    ready_evt.set()
+
+            threading.Thread(target=_run_serve_with_state, daemon=True).start()
+            existing_startup = startup_state
+
+    existing_startup["ready"].wait(timeout=10.0)
+    with _startup_lock:
+        if _in_flight_startup is existing_startup and existing_startup["ready"].is_set():
+            _in_flight_startup = None
+    return bool(existing_startup["ok"])

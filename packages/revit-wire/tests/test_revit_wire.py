@@ -1,5 +1,9 @@
 import io
+import os
+import subprocess
+import sys
 import zipfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -17,13 +21,17 @@ from revit_wire import (
     fetch_and_cache_github_repo,
     make_error_response,
     make_success_response,
+    normalize_dependency_list,
     parse_github_url,
     parse_pyproject,
     parse_requirements_txt,
     raise_for_error_envelope,
     resolve_da_script,
     resolve_target,
+    safe_extract_zip,
+    split_bare_comma_shorthand,
     validate_json_result,
+    zip_project_directory,
 )
 
 
@@ -64,6 +72,33 @@ def test_parse_pyproject_and_requirements_filters_internal_packages(tmp_path):
     assert discover_project_dependencies(str(tmp_path)) == ["numpy>=1.26", "pandas>=2.0"]
 
 
+def test_dependency_comma_shorthand_and_complex_pep508_preservation(tmp_path):
+    """Verify bare comma shorthand vs PEP 508 extras, ranges, quoted markers, and direct URLs (Issue 7.1)."""
+    assert split_bare_comma_shorthand("openpyxl, pillow , shapely") == ["openpyxl", "pillow", "shapely"]
+
+    complex_specs = [
+        "pydantic[email,dotenv]>=2.0,<3.0",
+        'requests>=2.28; python_version >= "3.10" and extra == "a,b"',
+        "custom-pkg @ https://example.com/wheels/custom_pkg-1.0,rc1-py3-none-any.whl",
+    ]
+    for spec in complex_specs:
+        assert split_bare_comma_shorthand(spec) == [spec]
+
+    assert normalize_dependency_list("openpyxl,pillow") == ["openpyxl", "pillow"]
+    assert normalize_dependency_list(complex_specs) == complex_specs
+
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        "[project]\nname = 'spec-test'\ndependencies = [\n"
+        '  "pydantic[email,dotenv]>=2.0,<3.0",\n'
+        "  'requests>=2.28; python_version >= \"3.10\" and extra == \"a,b\"',\n"
+        '  "custom-pkg @ https://example.com/wheels/custom_pkg-1.0,rc1-py3-none-any.whl",\n'
+        "]\n",
+        encoding="utf-8",
+    )
+    assert discover_project_dependencies(str(tmp_path)) == complex_specs
+
+
 def test_manifest_changes_immediately_when_file_is_edited(tmp_path):
     pkg = tmp_path / "my_pkg"
     pkg.mkdir()
@@ -72,7 +107,6 @@ def test_manifest_changes_immediately_when_file_is_edited(tmp_path):
     f1.write_text("X = 1\n", encoding="utf-8")
     f2.write_text("def check():\n    return True\n", encoding="utf-8")
 
-    # Ignored directories/files should not appear in manifest
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     (pkg / "__pycache__").mkdir()
@@ -82,7 +116,6 @@ def test_manifest_changes_immediately_when_file_is_edited(tmp_path):
     assert set(m1.keys()) == {"my_pkg/__init__.py", "my_pkg/checks.py"}
     h1 = compute_manifest_hash(m1)
 
-    # Editing a single character changes that file's hash and the manifest hash
     f2.write_text("def check():\n    return False\n", encoding="utf-8")
     m2 = compute_project_manifest(str(tmp_path))
     assert m2["my_pkg/__init__.py"] == m1["my_pkg/__init__.py"]
@@ -90,11 +123,97 @@ def test_manifest_changes_immediately_when_file_is_edited(tmp_path):
     assert compute_manifest_hash(m2) != h1
 
 
+def test_secret_exclusions_and_symlink_junction_containment(tmp_path, capsys):
+    """
+    Compare DA zip archive members against RPC manifest for a project containing ordinary sources,
+    `.env.example`, local credentials/keys, a file symlink, and a directory junction outside the root (Issue 4.1).
+    """
+    outside_dir = tmp_path / "outside_secrets"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "leak.py"
+    outside_file.write_text("OUTSIDE_SECRET = 'never_read_me'\n", encoding="utf-8")
+
+    proj = tmp_path / "project_root"
+    pkg = proj / "app"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("V = 1\n", encoding="utf-8")
+    (pkg / "__main__.py").write_text("result = 1\n", encoding="utf-8")
+    (proj / ".env.example").write_text("APS_CLIENT_ID=\n", encoding="utf-8")
+
+    # Secret files & credential directories that MUST be excluded
+    (proj / ".env").write_text("APS_CLIENT_SECRET=live_secret\n", encoding="utf-8")
+    (proj / ".env.production").write_text("PROD_TOKEN=live_prod\n", encoding="utf-8")
+    (proj / "credentials.json").write_text('{"key": "secret"}', encoding="utf-8")
+    (proj / "local.settings.json").write_text('{"Values": {}}', encoding="utf-8")
+    (proj / "appsettings.local.json").write_text('{"secret": 1}', encoding="utf-8")
+    (proj / "token_cache_abcdef123456.json").write_text('{"refresh_token": "tok"}', encoding="utf-8")
+    (proj / "signing.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    aws_dir = proj / ".aws"
+    aws_dir.mkdir()
+    (aws_dir / "credentials").write_text("[default]\naws_secret_access_key = xxx\n", encoding="utf-8")
+
+    # Create a directory junction (Windows) or directory symlink (POSIX) pointing outside `proj`
+    junction_path = proj / "linked_outside_dir"
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction_path), str(outside_dir)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.symlink(str(outside_dir), str(junction_path), target_is_directory=True)
+
+    # Create a file symlink pointing outside `proj` (when OS privileges allow; otherwise verify via realpath hook)
+    file_link = proj / "linked_leak.py"
+    created_file_symlink = False
+    try:
+        os.symlink(str(outside_file), str(file_link))
+        created_file_symlink = True
+    except OSError:
+        file_link.write_text("PLACEHOLDER\n", encoding="utf-8")
+
+    orig_realpath = os.path.realpath
+
+    def fake_realpath(p):
+        if not created_file_symlink and os.path.normcase(os.path.abspath(p)) == os.path.normcase(str(file_link)):
+            return orig_realpath(str(outside_file))
+        return orig_realpath(p)
+
+    try:
+        with patch("os.path.realpath", side_effect=fake_realpath):
+            manifest = compute_project_manifest(str(proj))
+            err_manifest = capsys.readouterr().err
+
+            zip_bytes = zip_project_directory(str(proj))
+            err_zip = capsys.readouterr().err
+
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            zip_members = set(zf.namelist())
+
+        expected_members = {".env.example", "app/__init__.py", "app/__main__.py"}
+        assert set(manifest.keys()) == expected_members
+        assert zip_members == expected_members
+
+        # Single-line warning printed to stderr naming skipped secret & external paths
+        assert err_manifest.strip().count("\n") == 0
+        assert ".env" in err_manifest
+        assert "credentials.json" in err_manifest
+        assert ".aws/" in err_manifest
+        assert "linked_outside_dir/ (outside project root)" in err_manifest
+        assert "linked_leak.py (outside project root)" in err_manifest
+        assert err_zip.strip().count("\n") == 0
+    finally:
+        if junction_path.exists() or os.path.islink(junction_path):
+            if sys.platform == "win32":
+                subprocess.run(["cmd", "/c", "rmdir", str(junction_path)], capture_output=True)
+            else:
+                os.unlink(junction_path)
+
+
 def test_github_url_parsing_and_commit_sha_caching(tmp_path):
     owner, repo, ref, sub, is_blob = parse_github_url("https://github.com/acme/revit-checks/tree/main/src/checks")
     assert (owner, repo, ref, sub, is_blob) == ("acme", "revit-checks", "main", "src/checks", False)
 
-    # Build a synthetic GitHub zipball with a top-level prefix folder
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("acme-revit-checks-abcdef1/pyproject.toml", '[project]\nname = "checks"\ndependencies = ["rich"]\n')
@@ -111,14 +230,12 @@ def test_github_url_parsing_and_commit_sha_caching(tmp_path):
     with patch("revit_wire.packaging.resolve_github_commit_sha", return_value="abcdef1234567890"), patch(
         "revit_wire.packaging.fetch_github_repo_zip", side_effect=fake_fetch_zip
     ):
-        # First call downloads & extracts
         resolved1 = resolve_target("https://github.com/acme/revit-checks", cache_root=str(tmp_path))
         assert len(download_calls) == 1
         assert resolved1.is_github is True
         assert resolved1.dependencies == ["rich"]
         assert resolved1.entry_file.endswith("__main__.py")
 
-        # Second call with same commit SHA hits local cache — zero network download!
         resolved2 = resolve_target("https://github.com/acme/revit-checks", cache_root=str(tmp_path))
         assert len(download_calls) == 1
         assert resolved2.entry_file == resolved1.entry_file
@@ -141,7 +258,6 @@ def test_resolve_da_script_preserves_package_imports_and_sys_argv(tmp_path):
     run_dir = tmp_path / "da_work"
     run_dir.mkdir()
 
-    import os
     old_cwd = os.getcwd()
     try:
         os.chdir(run_dir)
@@ -150,6 +266,23 @@ def test_resolve_da_script_preserves_package_imports_and_sys_argv(tmp_path):
         assert ns["result"] == "REV:42"
     finally:
         os.chdir(old_cwd)
+
+
+def test_resolve_da_script_inline_division_and_missing_paths():
+    """
+    Verify Issue 7.5:
+      - `'21 / 2'` is recognized as an inline Python expression and evaluates to `10.5`.
+      - `'missing.py'`, `'scripts/count_walls.py'`, and `'./missing_dir'` fail clearly with `FileNotFoundError`.
+    """
+    script_bytes, deps = resolve_da_script("21 / 2")
+    assert deps == []
+    ns = {"__name__": "__main__"}
+    exec(compile(script_bytes.decode("utf-8"), "script.py", "exec"), ns)
+    assert ns["result"] == 10.5
+
+    for bad_target in ("missing.py", "scripts/count_walls.py", "./missing_dir"):
+        with pytest.raises(FileNotFoundError):
+            resolve_da_script(bad_target)
 
 
 def test_uv_pip_fallback_and_wheelhouse_zip_caching(tmp_path):
@@ -170,24 +303,45 @@ def test_uv_pip_fallback_and_wheelhouse_zip_caching(tmp_path):
         assert len(install_calls) == 1
         assert len(z1) > 0
 
-        # Second call reuses the cached zip on disk without invoking pip again
         h2, z2, p2 = ensure_cached_wheelhouse_zip(["dummy==1.0"], cache_root=str(tmp_path))
         assert len(install_calls) == 1
         assert h1 == h2
         assert z1 == z2
 
 
-def test_github_token_fallback_to_gh_cli(monkeypatch):
-    from types import SimpleNamespace
+def test_github_token_keyring_order_and_fallback_to_gh_cli(monkeypatch):
+    """Verify `_resolve_github_token` is hermetic (mocked keyring) and checks services in exact order."""
     from revit_wire.packaging import _resolve_github_token
 
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN", raising=False)
 
+    queried_services = []
+    fake_kr_module = SimpleNamespace(
+        get_password=lambda svc, key: (queried_services.append((svc, key)) or None)
+    )
+
     fake_proc = SimpleNamespace(returncode=0, stdout="gho_cli_token_123\n")
-    with patch("revit_wire.packaging.subprocess.run", return_value=fake_proc) as run_mock:
+    with patch.dict(sys.modules, {"keyring": fake_kr_module}), patch(
+        "revit_wire.packaging.subprocess.run", return_value=fake_proc
+    ) as run_mock:
         assert _resolve_github_token() == "gho_cli_token_123"
         run_mock.assert_called_once()
+        assert queried_services == [
+            ("revire", "GITHUB_TOKEN"),
+            ("revit-rpc", "GITHUB_TOKEN"),
+            ("revit-da-runner", "GITHUB_TOKEN"),
+        ]
+
+    # When `revit-rpc` holds a token, it returns without calling `gh` subprocess
+    fake_kr_hit = SimpleNamespace(
+        get_password=lambda svc, key: "ghp_from_rpc_kr" if svc == "revit-rpc" else None
+    )
+    with patch.dict(sys.modules, {"keyring": fake_kr_hit}), patch(
+        "revit_wire.packaging.subprocess.run"
+    ) as no_gh_mock:
+        assert _resolve_github_token() == "ghp_from_rpc_kr"
+        no_gh_mock.assert_not_called()
 
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_env_token_456")
     assert _resolve_github_token() == "ghp_env_token_456"
@@ -216,6 +370,8 @@ def test_github_slashed_branch_name_resolution(tmp_path):
 
 
 def test_discover_venv_pypi_packages_filters_local_and_internal_packages(tmp_path, monkeypatch):
+    import json
+
     site_dir = tmp_path / "site-packages"
     site_dir.mkdir()
 
@@ -227,7 +383,6 @@ def test_discover_venv_pypi_packages_filters_local_and_internal_packages(tmp_pat
             encoding="utf-8",
         )
         if direct_url is not None:
-            import json
             (dist / "direct_url.json").write_text(json.dumps(direct_url), encoding="utf-8")
 
     write_dist("openpyxl", "openpyxl", "3.1.5")
@@ -245,14 +400,12 @@ def test_discover_venv_pypi_packages_filters_local_and_internal_packages(tmp_pat
     discovered = discover_venv_pypi_packages(site_dirs=[str(site_dir)])
     assert discovered == ["openpyxl", "Pillow"]
 
-    # Outside a virtual environment (`sys.prefix == sys.base_prefix`), auto-discovery returns `[]`
     monkeypatch.setattr("sys.prefix", "/usr")
     monkeypatch.setattr("sys.base_prefix", "/usr")
     assert discover_venv_pypi_packages() == []
 
 
 def test_run_wheelhouse_install_skip_unavailable_retries_without_sdist_only_pkg(tmp_path, capsys):
-    from types import SimpleNamespace
     from revit_wire.packaging import run_wheelhouse_install
 
     calls = []
@@ -285,8 +438,6 @@ def test_run_wheelhouse_install_skip_unavailable_retries_without_sdist_only_pkg(
 
 
 def test_safe_extract_zip_blocks_zip_slip_traversal(tmp_path):
-    from revit_wire import safe_extract_zip
-
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("../../escaped.py", "Evil = True\n")
@@ -295,7 +446,3 @@ def test_safe_extract_zip_blocks_zip_slip_traversal(tmp_path):
         with pytest.raises(ValueError, match="Unsafe path"):
             safe_extract_zip(zf, str(tmp_path / "target"))
     assert not (tmp_path.parent / "escaped.py").exists()
-
-
-
-

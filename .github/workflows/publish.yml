@@ -55,12 +55,23 @@ jobs:
           python -m build packages/revit-da-runner --outdir dist/revit-da-runner
           python -m twine check --strict dist/revit-wire/* dist/revit-rpc/* dist/revit-da-runner/*
           python -c "
-          import glob, zipfile
+          import glob, tarfile, zipfile
+          sdists = glob.glob('dist/revit-da-runner/revit_da_runner-*.tar.gz')
+          assert len(sdists) == 1
+          with tarfile.open(sdists[0], 'r:gz') as tf:
+              assert any(n.endswith('/THIRD_PARTY_NOTICES.md') for n in tf.getnames())
+
           whls = glob.glob('dist/revit-da-runner/revit_da_runner-*.whl')
           assert len(whls) == 1, whls
           with zipfile.ZipFile(whls[0]) as z:
-              bundle = [n for n in z.namelist() if n.endswith('data/OmniScript.bundle.zip')]
+              names = z.namelist()
+              assert any(n.endswith('licenses/THIRD_PARTY_NOTICES.md') for n in names)
+              bundle = [n for n in names if n.endswith('data/OmniScript.bundle.zip')]
               assert len(bundle) == 1 and z.getinfo(bundle[0]).file_size > 5_000_000
+              with zipfile.ZipFile(z.open(bundle[0])) as bz:
+                  bnames = bz.namelist()
+                  assert any(n.endswith('OmniScript.bundle/THIRD_PARTY_NOTICES.md') for n in bnames)
+                  assert any(n.endswith('Contents/python/LICENSE.txt') for n in bnames)
           "
 
       - name: Upload built distributions
@@ -70,6 +81,7 @@ jobs:
           path: dist/
 
   publish-pypi:
+    if: github.event_name == 'release'
     needs: build-and-test
     runs-on: ubuntu-latest
     permissions:

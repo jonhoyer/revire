@@ -7,7 +7,7 @@ from revit_rpc import cli as revit
 
 
 def test_revit_cli_inline_code_flag():
-    """Verify `revit-rpc -c "<code>"` runs inline Python code via exec_code."""
+    """Verify `revit-rpc -c "<code>"` runs inline Python code via exec_code (and forwards `--remote`)."""
     with patch("sys.argv", ["revit", "-c", "print('hello from cli')"]), patch(
         "sys.stdin.isatty", return_value=True
     ), patch("revit_rpc.cli.exec_code", return_value="hello from cli") as mock_exec_code, patch(
@@ -23,6 +23,22 @@ def test_revit_cli_inline_code_flag():
             timeout=None,
         )
         assert mock_stdout.getvalue() == "hello from cli\n"
+
+    with patch("sys.argv", ["revit", "--remote", "-c", "1 + 1"]), patch(
+        "sys.stdin.isatty", return_value=True
+    ), patch("revit_rpc.cli.exec_code", return_value=2) as mock_remote_exec, patch(
+        "sys.stdout", new_callable=StringIO
+    ):
+        revit.main()
+        mock_remote_exec.assert_called_once_with(
+            "1 + 1",
+            host=None,
+            port=None,
+            url=None,
+            token=None,
+            timeout=None,
+            remote=True,
+        )
 
 
 def test_revit_cli_stdin():
@@ -115,19 +131,44 @@ def test_revit_cli_named_module_pytest_forwards_args_and_exit_code():
     assert excinfo.value.code == 1
 
 
-def test_revit_cli_deps_flag(tmp_path):
-    """Verify `-d / --deps` forwards explicit dependencies to `run`."""
+def test_revit_cli_deps_flag_bare_shorthand_and_complex_pep508(tmp_path):
+    """Verify `-d / --deps` expands bare comma shorthand while preserving PEP 508 specs with commas."""
     script = tmp_path / "run_me.py"
     script.write_text("result = 1\n", encoding="utf-8")
 
+    marker_spec = 'requests>=2.28; python_version >= "3.10" and sys_platform == "win32"'
+    url_spec = "pkg @ https://example.com/wheels/pkg-1.0,build2-py3-none-any.whl"
+
     with patch(
         "sys.argv",
-        ["revit", "-d", "openpyxl,pillow", "--deps=pypdfium2", str(script)],
+        [
+            "revit",
+            "-d",
+            "openpyxl,pillow",
+            "--deps=pypdfium2",
+            "-d",
+            "numpy>=1.20,<2.0",
+            "-d",
+            "pydantic[email,dotenv]>=2.0",
+            "-d",
+            marker_spec,
+            "-d",
+            url_spec,
+            str(script),
+        ],
     ), patch("sys.stdin.isatty", return_value=True), patch(
         "revit_rpc.cli.run", return_value=1
     ) as mock_run, patch("sys.stdout", new_callable=StringIO):
         revit.main()
-        assert mock_run.call_args.kwargs["dependencies"] == ["openpyxl,pillow", "pypdfium2"]
+        assert mock_run.call_args.kwargs["dependencies"] == [
+            "openpyxl",
+            "pillow",
+            "pypdfium2",
+            "numpy>=1.20,<2.0",
+            "pydantic[email,dotenv]>=2.0",
+            marker_spec,
+            url_spec,
+        ]
 
 
 def test_revit_cli_version_flag():
@@ -137,6 +178,3 @@ def test_revit_cli_version_flag():
         revit.main(["--version"])
     assert excinfo.value.code == 0
     assert mock_stdout.getvalue().strip() == f"revit-rpc {__version__}"
-
-
-

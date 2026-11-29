@@ -23,7 +23,7 @@ Before executing user code, the runner populates Python's `builtins` module with
 | :--- | :--- | :--- |
 | `doc` | `Autodesk.Revit.DB.Document` (or `None`) | The active or opened Revit `Document`. |
 | `app` | `Autodesk.Revit.ApplicationServices.Application` | The underlying Revit `Application` service (`uiapp.Application` on desktop, `data.RevitApp` on Design Automation). |
-| `files` | `dict[str, str]` | Mapping of staged auxiliary input filenames (e.g. `"mapping.json"`) to their absolute local file paths on the Revit host. Empty `{}` when no extra files were staged. |
+| `files` | `dict[str, str]` | Mapping of user-staged auxiliary input filenames (e.g. `"mapping.json"`) to their absolute local file paths on the Revit host. Empty `{}` when no extra files were staged (internal runner artifacts such as `dependencies.zip` are never exposed in `files`). |
 
 ### 2.2 Desktop-Only Builtins (`revit-rpc` Live UI Extensions)
 
@@ -41,7 +41,7 @@ The following globals require an interactive Revit UI session and are **only** p
 ## 3. Target Layout, Imports & `sys.argv`
 
 ### 3.1 Runnable Targets
-Both runners accept any of the following execution targets:
+Both runners accept portable execution targets (1–4), while desktop `revit-rpc` additionally provides `-m <module_name>` (5):
 1. **Single `.py` script:** `path/to/script.py`
 2. **Python package / project directory:** `path/to/project` containing either:
    * `__main__.py` at the target directory root
@@ -51,20 +51,21 @@ Both runners accept any of the following execution targets:
    * `https://github.com/<owner>/<repo>`
    * `https://github.com/<owner>/<repo>/tree/<ref>[/<subpath>]`
    * `https://github.com/<owner>/<repo>/blob/<ref>/<path/to/script.py>`
-4. **Inline code (`-c "<python_code>"`):** Evaluated as an expression when possible; otherwise executed as statements.
-5. **Installed CLI module (`revit-rpc -m <module_name>`):** Executed via `runpy.run_module(..., run_name="__main__")` (e.g., `revit-rpc -m pytest tests/`).
+4. **Inline code (`revit-rpc -c "<code>"` or `revit-da-runner -s "<code>"`):** Evaluated as a Python expression when possible (returning the expression value in `result`); otherwise executed as statements (returning the `result` variable if assigned).
+5. **Desktop CLI module (`revit-rpc -m <module_name>`):** On the desktop CLI, `-m` selects an importable Python module executed via `runpy.run_module(..., run_name="__main__")` (e.g., `revit-rpc -m pytest tests/`). *(Note: on the `revit-da-runner` CLI, `-m` / `--model` selects the target Revit `.rvt` or ACC Cloud Model.)*
 
 ### 3.2 `sys.path` & Package Context
 When running a package or project directory:
 * Both the project root and `src/` (if present) are prepended to `sys.path`.
 * Relative imports (`from . import helpers`) and top-level package imports (`from my_pkg import helpers`) work identically on both `revit-rpc` and `revit-da-runner`.
 
-### 3.3 Command-Line Arguments (`sys.argv`)
-All trailing CLI arguments passed after the target are forwarded verbatim into `sys.argv`:
-```python
-sys.argv == [entry_file_path, *cli_args]
-```
-Standard library `argparse.ArgumentParser()` works out of the box in `__main__.py` or any `.py` script on both runners.
+### 3.3 Command-Line Arguments (`sys.argv`) & Exit Handling
+* All trailing CLI arguments passed after the target are forwarded verbatim into `sys.argv`:
+  ```python
+  sys.argv == [entry_file_path, *cli_args]
+  ```
+* Standard library `argparse.ArgumentParser()` works out of the box in `__main__.py` or any `.py` script on both runners.
+* Calling `sys.exit(0)` or `sys.exit(None)` (including `argparse` `--help`) completes cleanly with `status == "success"`. Calling `sys.exit(code)` with a non-zero integer or message produces `status == "error"` with `error_type == "SystemExit"`.
 
 ---
 
@@ -74,16 +75,18 @@ Projects may declare third-party Python dependencies in either:
 * `pyproject.toml` (`[project].dependencies`)
 * `requirements.txt`
 
-`revit-wire` resolves the target Revit runtime's Python minor version and platform ABI (e.g., `3.11` / `win_amd64` for Revit 2026) and stages binary wheels (`--only-binary=:all:`) into an isolated wheelhouse, cached by a deterministic SHA-256 `dep_hash`.
+`revit-wire` resolves the target Revit runtime's Python minor version and platform ABI—dynamically discovered via `GET /info` on desktop `revit-rpc` (e.g., `3.10`–`3.13` / `win_amd64`), and CPython `3.12` / `win_amd64` in `revit-da-runner`'s bundled `OmniScript` engine—and stages binary wheels (`--only-binary=:all:`) into an isolated wheelhouse cached by a deterministic SHA-256 `dep_hash`.
 
 ---
 
-## 5. Transactions
+## 5. Transactions & Atomicity
 
-* **Portable Transaction Rule:** Scripts that modify `doc` must explicitly open and commit (or roll back) their own `Autodesk.Revit.DB.Transaction(doc, "...")`.
-* **Outer `TransactionGroup`:** Both runners wrap execution in a `TransactionGroup`:
-  * In `revit-da-runner`, committed transactions are assimilated into the output `.rvt` or synced to ACC Central (`--sync`).
-  * In `revit-rpc`, the desktop Transaction Safeguard either rolls back (`Assimilate` vs `RollBack`) or commits the outer `TransactionGroup` depending on the active safeguard toggle in Revit.
+* **Portable Transaction Rule:** Scripts that modify `doc` must explicitly open and finish (`Commit()` or `RollBack()`) every `Autodesk.Revit.DB.Transaction(doc, "...")`.
+* **Outer `TransactionGroup`:** Both runners wrap execution in an outer `TransactionGroup` and verify every Revit `TransactionStatus`:
+  * **Clean success:** The outer `TransactionGroup` is assimilated (`TransactionStatus.Committed`) only when user code completes without raising an unhandled exception, `result` passes JSON-serialisability validation, no inner `Transaction` was left open (`doc.IsModifiable == False`), and—on desktop `revit-rpc`—the Transaction Safeguard is disarmed. In `revit-da-runner`, assimilated changes are saved to `result.rvt` and/or synced to ACC Central (`--sync`).
+  * **Desktop Safeguard armed (`revit-rpc`):** When the desktop Transaction Safeguard is enabled (the default unless disarmed), `revit-rpc` rolls back the outer `TransactionGroup` (`TransactionStatus.RolledBack`) before returning the call's `result`.
+  * **Script or validation failure:** If user code raises an unhandled exception or assigns a non-JSON-serialisable `result`, both runners roll back the outer `TransactionGroup` so partial edits never persist, and `revit-da-runner` skips saving/syncing the model.
+  * **Unclosed inner `Transaction` (`doc.IsModifiable == True`):** Leaving a script-owned `Transaction` open is treated as a script error (`status == "error"`). Because Revit requires inner transactions to finish before an outer `TransactionGroup` can roll back, both runners attempt `RollBack()`, explicitly report whether rollback was confirmed, and suppress any Design Automation model save or sync.
 
 ---
 
@@ -99,7 +102,7 @@ walls = list(DB.FilteredElementCollector(doc).OfClass(DB.Wall).WhereElementIsNot
 result = {"wall_count": len(walls), "title": doc.Title}
 ```
 
-If `result` is assigned a non-JSON-serialisable object (such as a raw `Autodesk.Revit.DB.Element` or `ElementId`), both runners fail the execution with a `TypeError` instructing the author to return plain data instead.
+If `result` is assigned a non-JSON-serialisable object (such as a raw `Autodesk.Revit.DB.Element` or `ElementId`), both runners roll back the outer `TransactionGroup` and fail the execution with a `TypeError` instructing the author to return plain data instead.
 
 ### 6.2 Canonical Response Envelope
 Both runners normalize execution outcomes into the canonical `revit-wire` dictionary envelope:
@@ -118,4 +121,3 @@ Both runners normalize execution outcomes into the canonical `revit-wire` dictio
 ```
 
 When `status == "error"`, both clients raise `revit_wire.RemoteRevitError(error, error_type, traceback)` (re-exported by both `revit_rpc` and `revit_da_runner`).
-

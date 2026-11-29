@@ -10,17 +10,15 @@ inside a running Autodesk Revit session over HTTP/NDJSON with real-time
 __version__ = "1.0.0"
 
 try:
-    from Autodesk.Revit.UI import IExternalEventHandler, ExternalEvent
+    from Autodesk.Revit.UI import ExternalEvent, IExternalEventHandler
     REVIT_API_AVAILABLE = True
 except ImportError:
     REVIT_API_AVAILABLE = False
     IExternalEventHandler = object
     ExternalEvent = object
 
-from .utils import setup_excepthook
-setup_excepthook()
-
 from revit_wire import RemoteRevitError
+
 from .client import (
     HOST,
     PORT,
@@ -40,8 +38,6 @@ from .server import start_background_server
 
 __all__ = [
     "__version__",
-    "HOST",
-    "PORT",
     "REVIT_API_AVAILABLE",
     "RemoteRevitError",
     "configure",
@@ -57,4 +53,3 @@ __all__ = [
     "save_config",
     "start_background_server",
 ]
-

@@ -2,13 +2,18 @@
 Authentication and HTTP request helpers for `revit-da-runner`:
   - `os.environ` + OS keychain (`keyring`) credential lookup with inline interactive auto-prompt and `--configure`
   - 2-legged APS OAuth (`get_access_token`)
-  - 3-legged APS OAuth (`get_3legged_token`, `refresh_3legged_token`) backed by persistent OSS state bucket (`omniscript-state-<hash>/token_cache.json`)
+  - App-scoped 3-legged APS OAuth (`get_3legged_token`, `refresh_3legged_token`) storing refresh tokens in OS `keyring`
+    (`APS_3LO_REFRESH_<app_hash>`) and short-lived access tokens in `<cache_root>/token_cache_<app_hash>.json`,
+    with explicit `--sync-token` cloud sharing to `omniscript-state-<app_hash>/token_cache.json` for serverless hosts.
 """
 import base64
 import getpass
+import hashlib
+import html
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+import secrets
 import sys
 import time
 import urllib.error
@@ -32,9 +37,23 @@ DEFAULT_CALLBACK_URL = "http://localhost:8080/"
 KEYRING_SERVICE = "revit-da-runner"
 TOKEN_CACHE_OBJECT_KEY = "token_cache.json"
 
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
 
-def _get_local_token_cache_path():
+
+def _app_short_hash(client_id):
+    return hashlib.sha256(str(client_id).strip().encode("utf-8")).hexdigest()[:12]
+
+
+def _get_legacy_unscoped_token_cache_path():
     return os.path.join(get_cache_root(), "token_cache.json")
+
+
+def _get_local_token_cache_path(client_id):
+    return os.path.join(get_cache_root(), f"token_cache_{_app_short_hash(client_id)}.json")
+
+
+def _get_3lo_keyring_username(client_id):
+    return f"APS_3LO_REFRESH_{_app_short_hash(client_id)}"
 
 
 def load_dotenv(dotenv_path=None):
@@ -55,7 +74,7 @@ def load_dotenv(dotenv_path=None):
 
 
 def is_headless_environment():
-    """Return True when running inside Azure Functions, CI, or when OMNI_HEADLESS=1."""
+    """Return True when running inside serverless hosts, CI, or when OMNI_HEADLESS=1."""
     return bool(
         os.environ.get("AZURE_FUNCTIONS_ENVIRONMENT")
         or os.environ.get("WEBSITE_SITE_NAME")
@@ -155,7 +174,38 @@ def resolve_aps_credentials(client_id=None, client_secret=None, interactive=None
     )
 
 
-def api_request(method, url, token=None, json_body=None, data=None, headers=None, retries=4):
+def _compute_retry_delay(attempt, headers=None):
+    if headers is not None:
+        ra = headers.get("Retry-After")
+        if ra is not None:
+            try:
+                return min(30.0, max(0.0, float(str(ra).strip())))
+            except ValueError:
+                pass
+    return float(min(30, 2 ** (attempt + 1)))
+
+
+def api_request(
+    method,
+    url,
+    token=None,
+    json_body=None,
+    data=None,
+    headers=None,
+    retries=None,
+    timeout=60,
+):
+    """
+    Execute an HTTP request against APS or S3.
+    Idempotent methods (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) default to 4 attempts,
+    retrying transient HTTP statuses (`429`, `502`, `503`, `504`, plus `500` on `GET`/`HEAD`)
+    and transport drops with `Retry-After` / exponential backoff.
+    Non-idempotent submissions and single-use credential exchanges (`POST`) default to 1 attempt.
+    """
+    upper_method = str(method).upper()
+    is_idempotent = upper_method in _IDEMPOTENT_METHODS
+    max_attempts = (4 if is_idempotent else 1) if retries is None else max(1, int(retries))
+
     req_headers = {}
     if token:
         req_headers["Authorization"] = f"Bearer {token}"
@@ -166,10 +216,10 @@ def api_request(method, url, token=None, json_body=None, data=None, headers=None
         data = json.dumps(json_body).encode("utf-8")
         req_headers["Content-Type"] = "application/json"
 
-    for attempt in range(retries):
-        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=upper_method)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
                 if not raw:
                     return resp.status, None
@@ -182,10 +232,21 @@ def api_request(method, url, token=None, json_body=None, data=None, headers=None
                     return resp.status, raw
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
+            retryable_status = e.code in (429, 502, 503, 504) or (
+                e.code == 500 and upper_method in ("GET", "HEAD")
+            )
+            if is_idempotent and retryable_status and attempt < max_attempts - 1:
+                wait_s = _compute_retry_delay(attempt, getattr(e, "headers", None))
+                print(
+                    f"   [HTTP {e.code} on {upper_method} {url}; retrying in {wait_s}s...]",
+                    file=sys.stderr,
+                )
+                time.sleep(wait_s)
+                continue
             return e.code, err_body
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
-            if attempt < retries - 1:
-                wait_s = 2 ** (attempt + 1)
+            if is_idempotent and attempt < max_attempts - 1:
+                wait_s = _compute_retry_delay(attempt)
                 print(f"   [Network blip: {e}; retrying in {wait_s}s...]", file=sys.stderr)
                 time.sleep(wait_s)
             else:
@@ -201,7 +262,7 @@ def get_access_token(client_id=None, client_secret=None):
     form_data = urllib.parse.urlencode(
         {
             "grant_type": "client_credentials",
-            "scope": "code:all data:write data:read bucket:create bucket:read bucket:delete",
+            "scope": "code:all data:write data:read bucket:create bucket:read",
         }
     ).encode("utf-8")
 
@@ -248,44 +309,117 @@ def _load_cloud_token_cache(token_2legged, client_id):
 
 
 def _save_cloud_token_cache(token_2legged, client_id, token_dict):
+    """Persist `token_dict` (requiring a usable `refresh_token`) to the app's OSS state bucket, propagating errors."""
     from .oss import ensure_state_bucket, upload_bytes_to_oss
 
-    try:
-        bucket_key = ensure_state_bucket(token_2legged, client_id)
-        data_bytes = json.dumps(token_dict, indent=2).encode("utf-8")
-        upload_bytes_to_oss(
-            token_2legged,
-            bucket_key,
-            TOKEN_CACHE_OBJECT_KEY,
-            data_bytes,
-            label="3-legged OAuth token cache",
+    refresh_tok = (token_dict or {}).get("refresh_token")
+    if not refresh_tok or not str(refresh_tok).strip():
+        raise RuntimeError(
+            "Cannot sync 3-legged OAuth token to cloud storage because no refresh_token is available."
         )
-    except Exception as e:
-        print(f"   WARNING: Could not persist token cache to cloud storage: {e}", file=sys.stderr)
+
+    bucket_key = ensure_state_bucket(token_2legged, client_id)
+    data_bytes = json.dumps(token_dict, indent=2).encode("utf-8")
+    upload_bytes_to_oss(
+        token_2legged,
+        bucket_key,
+        TOKEN_CACHE_OBJECT_KEY,
+        data_bytes,
+        label="3-legged OAuth token cache",
+    )
 
 
-def _save_local_token_cache(token_dict):
+def _write_restricted_json(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     try:
-        cache_path = _get_local_token_cache_path()
-        with open(cache_path, "w", encoding="utf-8") as f:
-            json.dump(token_dict, f, indent=2)
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        if os.name != "nt":
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+
+
+def _save_local_token_cache(client_id, token_dict):
+    """
+    Save the app-scoped 3LO credential locally:
+      - Refresh token is stored ONLY in OS `keyring` (`APS_3LO_REFRESH_<app_hash>`).
+      - Short-lived `access_token` + `expires_at` (without `refresh_token`) go in `token_cache_<app_hash>.json`.
+      - Only when `keyring` is unavailable does the app-scoped file store `refresh_token` (with owner-only permissions and a notice).
+    """
+    cache_path = _get_local_token_cache_path(client_id)
+    refresh_tok = str((token_dict or {}).get("refresh_token") or "").strip()
+    keyring_stored = False
+
+    if refresh_tok:
+        try:
+            _keyring_set(_get_3lo_keyring_username(client_id), refresh_tok)
+            keyring_stored = True
+        except Exception as kr_exc:
+            print(
+                f"WARNING: OS keychain unavailable ({kr_exc}); falling back to app-scoped token file '{cache_path}'.",
+                file=sys.stderr,
+            )
+
+    file_payload = {
+        k: v
+        for k, v in (token_dict or {}).items()
+        if k != "refresh_token" or not keyring_stored
+    }
+    try:
+        _write_restricted_json(cache_path, file_payload)
     except OSError:
         pass
 
 
-def _load_local_token_cache():
-    try:
-        cache_path = _get_local_token_cache_path()
-        if os.path.isfile(cache_path):
+def _load_local_token_cache(client_id):
+    """
+    Load the app-scoped 3LO credential for `client_id` from `token_cache_<app_hash>.json`
+    combined with `keyring`'s `APS_3LO_REFRESH_<app_hash>`.
+    Never reads or migrates an unscoped legacy `token_cache.json`.
+    """
+    cache_path = _get_local_token_cache_path(client_id)
+    data = {}
+    if os.path.isfile(cache_path):
+        try:
             with open(cache_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception:
-        pass
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data.update(loaded)
+        except Exception:
+            pass
+
+    kr_refresh = _keyring_get(_get_3lo_keyring_username(client_id))
+    if kr_refresh:
+        data["refresh_token"] = kr_refresh
+
+    if data:
+        return data
+
+    legacy_path = _get_legacy_unscoped_token_cache_path()
+    if os.path.isfile(legacy_path):
+        print(
+            f"NOTE: Ignoring legacy unscoped '{legacy_path}' with unknown app ownership; fresh sign-in is required for client_id '{str(client_id)[:6]}...'.",
+            file=sys.stderr,
+        )
     return None
 
 
-def refresh_3legged_token(client_id, client_secret, refresh_token_str, token_2legged=None):
-    """Exchange a 3-legged `refresh_token` for a new `access_token` + rotated `refresh_token`."""
+def refresh_3legged_token(
+    client_id,
+    client_secret,
+    refresh_token_str,
+    token_2legged=None,
+    sync_to_cloud=False,
+    save_local=True,
+):
+    """Exchange a single-use 3-legged `refresh_token` for a new `access_token` + rotated `refresh_token`."""
     credentials = f"{client_id}:{client_secret}".encode("utf-8")
     b64_auth = base64.b64encode(credentials).decode("ascii")
     form_data = urllib.parse.urlencode(
@@ -304,84 +438,130 @@ def refresh_3legged_token(client_id, client_secret, refresh_token_str, token_2le
             "Authorization": f"Basic {b64_auth}",
             "Content-Type": "application/x-www-form-urlencoded",
         },
+        retries=1,
     )
     if status != 200 or not isinstance(resp, dict) or "access_token" not in resp:
         raise RuntimeError(f"Failed to refresh 3-legged token ({status}): {resp}")
 
     resp["expires_at"] = time.time() + int(resp.get("expires_in", 3600))
-    _save_local_token_cache(resp)
+    if not resp.get("refresh_token"):
+        resp["refresh_token"] = refresh_token_str
 
-    tok_2lo = token_2legged or get_access_token(client_id, client_secret)
-    _save_cloud_token_cache(tok_2lo, client_id, resp)
+    if save_local:
+        _save_local_token_cache(client_id, resp)
+
+    if sync_to_cloud:
+        tok_2lo = token_2legged or get_access_token(client_id, client_secret)
+        _save_cloud_token_cache(tok_2lo, client_id, resp)
+
     return resp
 
 
-def get_3legged_token(client_id=None, client_secret=None, callback_url=None, token_2legged=None, headless=None):
-    """Obtain a 3-legged OAuth token with `code:all data:read data:write` scope."""
+def get_3legged_token(
+    client_id=None,
+    client_secret=None,
+    callback_url=None,
+    token_2legged=None,
+    headless=None,
+    sync_to_cloud=False,
+):
+    """
+    Obtain a 3-legged OAuth token with `code:all data:read data:write` scope.
+    - Ordinary desktop runs (`headless=False, sync_to_cloud=False`) stay strictly local (app-scoped `keyring` + cache file).
+    - Explicit `--sync-token` (`sync_to_cloud=True`) requires a refresh-capable credential and persists it to OSS, propagating errors.
+    - Headless runs (`headless=True`) read and rotate the app's refresh token in `omniscript-state-<app_hash>/token_cache.json`.
+    """
     env_token = os.environ.get("APS_THREE_LEGGED_TOKEN", "").strip()
-    if env_token:
+    if env_token and not sync_to_cloud:
         print("   Using 3-legged token from APS_THREE_LEGGED_TOKEN.")
         return env_token
 
     cid, csecret = resolve_aps_credentials(client_id, client_secret)
     is_headless = is_headless_environment() if headless is None else bool(headless)
-    tok_2lo = token_2legged or get_access_token(cid, csecret)
 
-    cloud_cache = _load_cloud_token_cache(tok_2lo, cid)
-    local_cache = _load_local_token_cache()
+    if is_headless:
+        tok_2lo = token_2legged or get_access_token(cid, csecret)
+        cache = _load_cloud_token_cache(tok_2lo, cid)
+        if not cache:
+            env_refresh = os.environ.get("APS_REFRESH_TOKEN", "").strip()
+            if env_refresh:
+                cache = {"refresh_token": env_refresh, "expires_at": 0}
+        if cache:
+            if (
+                not sync_to_cloud
+                and cache.get("expires_at", 0) > time.time() + 120
+                and cache.get("access_token")
+            ):
+                print("   Using cached 3-legged OAuth token from cloud state.")
+                return cache["access_token"]
+            if cache.get("refresh_token"):
+                print("   Refreshing headless 3-legged OAuth token...")
+                try:
+                    refreshed = refresh_3legged_token(
+                        cid,
+                        csecret,
+                        cache["refresh_token"],
+                        token_2legged=tok_2lo,
+                        sync_to_cloud=True,
+                        save_local=False,
+                    )
+                    print("   Successfully refreshed and persisted headless 3-legged token.")
+                    return refreshed["access_token"]
+                except Exception as e:
+                    raise RuntimeError(
+                        f"Headless 3-legged OAuth token refresh failed: {e}. "
+                        "Run `revit-da-runner --sync-token` locally to re-authenticate and push a fresh token to cloud storage."
+                    ) from e
 
-    cache = None
-    local_is_newer = False
-    if cloud_cache and local_cache:
-        if local_cache.get("expires_at", 0) > cloud_cache.get("expires_at", 0):
-            cache = local_cache
-            local_is_newer = True
-        else:
-            cache = cloud_cache
-            if cloud_cache.get("expires_at", 0) > local_cache.get("expires_at", 0):
-                _save_local_token_cache(cloud_cache)
-    elif local_cache:
-        cache = local_cache
-        local_is_newer = True
-    elif cloud_cache:
-        cache = cloud_cache
-        _save_local_token_cache(cloud_cache)
-    else:
+        raise RuntimeError(
+            "No valid 3-legged OAuth token found in cloud storage or APS_REFRESH_TOKEN environment variable, "
+            "and interactive browser login is disabled in headless mode. "
+            "Run `revit-da-runner --sync-token` locally to push your 3-legged token to cloud storage."
+        )
+
+    # Desktop mode: read ONLY local app-scoped cache (never read cloud cache on desktop)
+    cache = _load_local_token_cache(cid)
+    if not cache:
         env_refresh = os.environ.get("APS_REFRESH_TOKEN", "").strip()
         if env_refresh:
             cache = {"refresh_token": env_refresh, "expires_at": 0}
 
     if cache:
-        if cache.get("expires_at", 0) > time.time() + 120 and cache.get("access_token"):
-            if local_is_newer:
+        has_valid_access = cache.get("expires_at", 0) > time.time() + 120 and bool(
+            cache.get("access_token")
+        )
+        has_refresh = bool(cache.get("refresh_token"))
+
+        if has_valid_access and (not sync_to_cloud or has_refresh):
+            if sync_to_cloud:
+                tok_2lo = token_2legged or get_access_token(cid, csecret)
                 _save_cloud_token_cache(tok_2lo, cid, cache)
             print("   Using cached 3-legged OAuth token.")
             return cache["access_token"]
 
-        if cache.get("refresh_token"):
+        if has_refresh:
             try:
                 print("   Refreshing 3-legged OAuth token...")
+                tok_2lo = (token_2legged or get_access_token(cid, csecret)) if sync_to_cloud else token_2legged
                 refreshed = refresh_3legged_token(
                     cid,
                     csecret,
                     cache["refresh_token"],
                     token_2legged=tok_2lo,
+                    sync_to_cloud=sync_to_cloud,
+                    save_local=True,
                 )
-                print("   Successfully refreshed and persisted 3-legged token.")
+                print("   Successfully refreshed 3-legged token.")
                 return refreshed["access_token"]
             except Exception as e:
-                if is_headless:
-                    raise RuntimeError(
-                        f"Headless 3-legged OAuth token refresh failed: {e}. "
-                        "Run `revit-da-runner --sync-token` locally to re-authenticate and push a fresh token to cloud storage."
-                    ) from e
+                if sync_to_cloud and not sys.stdin.isatty():
+                    raise
                 print(f"   Could not refresh cached token ({e}); starting interactive login...")
 
-    if is_headless:
+    if sync_to_cloud and env_token and not sys.stdin.isatty():
         raise RuntimeError(
-            "No valid 3-legged OAuth token found in cloud storage or APS_REFRESH_TOKEN environment variable, "
-            "and interactive browser login is disabled in headless/Azure mode. "
-            "Run `revit-da-runner --sync-token` locally to push your 3-legged token to cloud storage."
+            "APS_THREE_LEGGED_TOKEN provides an access token only and cannot satisfy `--sync-token` "
+            "without a refresh token or interactive browser login."
         )
 
     redirect_uri = callback_url or os.environ.get("APS_CALLBACK_URL") or DEFAULT_CALLBACK_URL
@@ -393,6 +573,7 @@ def get_3legged_token(client_id=None, client_secret=None, callback_url=None, tok
     port = parsed_cb.port or 8080
     callback_path = parsed_cb.path or "/"
 
+    oauth_state = secrets.token_urlsafe(24)
     auth_code_holder = {"code": None, "error": None}
 
     class _OAuthCallbackHandler(BaseHTTPRequestHandler):
@@ -407,7 +588,17 @@ def get_3legged_token(client_id=None, client_secret=None, callback_url=None, tok
                 return
 
             qs = urllib.parse.parse_qs(parsed.query)
-            if "code" in qs:
+            returned_state = qs.get("state", [None])[0]
+            if returned_state != oauth_state:
+                auth_code_holder["error"] = "Invalid or missing OAuth state parameter."
+                safe_err = html.escape(auth_code_holder["error"])
+                body = (
+                    f"<html><body><h2>Authentication Failed</h2><p>{safe_err}</p></body></html>".encode(
+                        "utf-8"
+                    )
+                )
+                self.send_response(400)
+            elif "code" in qs:
                 auth_code_holder["code"] = qs["code"][0]
                 body = (
                     b"<html><body><h2>revit-da-runner 3-Legged Authentication Successful!</h2>"
@@ -415,11 +606,15 @@ def get_3legged_token(client_id=None, client_secret=None, callback_url=None, tok
                 )
                 self.send_response(200)
             else:
-                auth_code_holder["error"] = qs.get(
+                raw_err = qs.get(
                     "error_description", qs.get("error", ["Unknown OAuth error"])
                 )[0]
-                body = f"<html><body><h2>Authentication Failed</h2><p>{auth_code_holder['error']}</p></body></html>".encode(
-                    "utf-8"
+                auth_code_holder["error"] = str(raw_err)
+                safe_err = html.escape(auth_code_holder["error"])
+                body = (
+                    f"<html><body><h2>Authentication Failed</h2><p>{safe_err}</p></body></html>".encode(
+                        "utf-8"
+                    )
                 )
                 self.send_response(400)
 
@@ -434,6 +629,7 @@ def get_3legged_token(client_id=None, client_secret=None, callback_url=None, tok
             "client_id": cid,
             "redirect_uri": redirect_uri,
             "scope": "code:all data:read data:write",
+            "state": oauth_state,
         }
     )
     authorize_url = f"{APS_BASE_URL}/authentication/v2/authorize?{auth_params}"
@@ -444,7 +640,7 @@ def get_3legged_token(client_id=None, client_secret=None, callback_url=None, tok
 
     opener = urllib.request.build_opener(_NoRedirect)
     try:
-        opener.open(f"https://idp.auth.autodesk.com/as/authorize?{auth_params}")
+        opener.open(f"https://idp.auth.autodesk.com/as/authorize?{auth_params}", timeout=10)
     except urllib.error.HTTPError as e:
         loc = e.headers.get("Location", "")
         if "request-error" in loc:
@@ -454,6 +650,8 @@ def get_3legged_token(client_id=None, client_secret=None, callback_url=None, tok
                 f"  1. Your APS Application type is 'Traditional Web App' (not 'Server-to-Server').\n"
                 f"  2. Its Callback URL is set to '{redirect_uri}'."
             )
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
 
     print("\n   [3-Legged Auth] Opening browser for Autodesk login (Press Ctrl+C to abort)...")
     print(f"   Authorize URL: {authorize_url}\n")
@@ -490,14 +688,23 @@ def get_3legged_token(client_id=None, client_secret=None, callback_url=None, tok
             "Authorization": f"Basic {b64_auth}",
             "Content-Type": "application/x-www-form-urlencoded",
         },
+        retries=1,
     )
-    if status != 200:
+    if status != 200 or not isinstance(resp, dict) or "access_token" not in resp:
         raise RuntimeError(f"Failed to exchange authorization code for 3-legged token ({status}): {resp}")
 
     resp["expires_at"] = time.time() + int(resp.get("expires_in", 3600))
-    _save_local_token_cache(resp)
-    _save_cloud_token_cache(tok_2lo, cid, resp)
+    _save_local_token_cache(cid, resp)
 
-    print("   Successfully obtained and cached 3-legged OAuth token (local + cloud).")
+    if sync_to_cloud:
+        if not resp.get("refresh_token"):
+            raise RuntimeError(
+                "3-legged OAuth response did not include a refresh_token to persist for `--sync-token`."
+            )
+        tok_2lo = token_2legged or get_access_token(cid, csecret)
+        _save_cloud_token_cache(tok_2lo, cid, resp)
+        print("   Successfully obtained and cached 3-legged OAuth token (local + cloud).")
+    else:
+        print("   Successfully obtained and cached 3-legged OAuth token locally.")
+
     return resp["access_token"]
-

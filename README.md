@@ -8,7 +8,7 @@
 
 Just as **Revit** is a portmanteau of *Revise-Instantly* (*Revise* + *Edit*), **`revire`** combines **Revit** (*Revise*) + **Wire** — wiring plain Python scripts, multi-file packages, GitHub repositories, and AI coding agents directly into Revit over a shared runtime contract.
 
-Whether you are iterating live against an open Revit session on your desktop (or over an SSH tunnel) with **`revit-rpc`**, or running batch cloud jobs against ACC / BIM 360 / local `.rvt` models on Autodesk Platform Services (APS) Design Automation with **`revit-da-runner`**, your Python code is **100% identical** and requires **zero runner-specific imports**.
+Whether you are iterating live against an open Revit session on your desktop (or over an SSH tunnel) with **`revit-rpc`**, or running batch cloud jobs against ACC / BIM 360 / local `.rvt` models on Autodesk Platform Services (APS) Design Automation with **`revit-da-runner`**, your Python code is **100% identical** and requires **zero runner-specific imports** (`Python >= 3.10`).
 
 ---
 
@@ -16,9 +16,9 @@ Whether you are iterating live against an open Revit session on your desktop (or
 
 | PyPI Package | Import Name | Purpose |
 | :--- | :--- | :--- |
-| **[`revit-wire`](packages/revit-wire)** | `revit_wire` | Pure-stdlib runtime contract ([`SPEC.md`](SPEC.md)), `RemoteRevitError`, result envelope validation, GitHub/package target resolution, per-file SHA-256 manifest hashing, and ABI-targeted dependency wheelhouse builder. |
-| **[`revit-rpc`](packages/revit-rpc)** | `revit_rpc` | Live Revit HTTP RPC client, server, and CLI. Features real-time `stdout`/`stderr` console streaming, unbounded batch execution, GitHub URL execution, and incremental content-addressed remote file/dependency staging over SSH/HTTP tunnels. |
-| **[`revit-da-runner`](packages/revit-da-runner)** | `revit_da_runner` | Stateless APS Design Automation for Revit runner + bundled `OmniScript` C# AppBundle. Supports ACC Cloud Models & local `.rvt` files, content-addressed OSS caching, and OS keychain (`keyring`) + `os.environ` authentication. |
+| **[`revit-wire`](packages/revit-wire)** | `revit_wire` | Pure-stdlib runtime contract ([`SPEC.md`](SPEC.md)), `RemoteRevitError`, result envelope validation, GitHub/package target resolution, per-file SHA-256 manifest hashing, and ABI-targeted dependency wheelhouse builder (`Python >= 3.10`). |
+| **[`revit-rpc`](packages/revit-rpc)** | `revit_rpc` | Live Revit HTTP RPC client, server, and CLI. Features real-time `stdout`/`stderr` console streaming, unbounded batch execution, GitHub URL execution, and incremental content-addressed remote file/dependency staging over SSH/HTTP tunnels (`Python >= 3.10`). |
+| **[`revit-da-runner`](packages/revit-da-runner)** | `revit_da_runner` | Stateless APS Design Automation for Revit 2026 runner + bundled `OmniScript` C# AppBundle (CPython 3.12). Supports ACC Cloud Models & local `.rvt` files, content-addressed OSS caching, and OS keychain (`keyring`) + `os.environ` authentication (`Python >= 3.10`). |
 
 ---
 
@@ -50,37 +50,39 @@ result = {"title": doc.Title, "count": len(elements)}
 
 ### 2. Run Live in Desktop Revit (`revit-rpc`)
 
-#### Start the Server Inside Revit (One-Time Setup)
-Choose either setup option inside Autodesk Revit:
+#### Primary Setup — Native `RevitPythonServer` MSI Installer
+1. Ensure a 64-bit **Python >= 3.10** installation is on Windows `PATH`, and install `revit-rpc` into that base Python environment (which Revit resolves at startup):
+   ```powershell
+   python -m pip install revit-rpc
+   ```
+2. Download and install the versioned **`RevitPythonServer.msi`** installer from **[RevitPythonServer Releases](https://github.com/fireschnupfen/RevitPythonServer/releases)**, then launch Autodesk Revit and open a model.
+3. Verify connectivity and inspect the open document from any terminal:
+   ```bash
+   python -m revit_rpc status
+   python -m revit_rpc -c "doc.Title"
+   ```
+   > **Transaction Safeguard (Default: ON):** By default, the Transaction Safeguard rolls back all model modifications after each call so exploratory commands can never accidentally alter your model. Toggle the Safeguard button **OFF** in the Revit ribbon when you want committed `Transaction`s to persist as an Undo step.
 
-* **Option A — Via [pyRevit](https://github.com/pyrevitlabs/pyRevit) (`startup.py`):**
-  Install `revit-rpc` into your pyRevit CPython environment (or add its path to `sys.path`) and add a `startup.py` file at the root of your `.extension` folder:
-  ```python
-  # MyTools.extension/startup.py
-  from revit_rpc import start_background_server
+#### Alternative Setup — Via [pyRevit 5](https://github.com/pyrevitlabs/pyRevit) (`startup.py`)
+If you use pyRevit with a CPython `>= 3.10` engine (e.g., pyRevit 5's CPython 3.12), install `revit-rpc` into that environment and add a `startup.py` script at the root of your `.extension` folder:
+```python
+# MyTools.extension/startup.py
+from revit_rpc import start_background_server
 
-  # safeguard_checker=False allows committed Transactions to persist in the model.
-  # Pass True (the default) or a ribbon-button callback for read-only rollback mode.
-  start_background_server(__revit__, safeguard_checker=False)
-  ```
-* **Option B — Via [RevitPythonServer](https://github.com/fireschnupfen/RevitPythonServer):**
-  Install the standalone native **[RevitPythonServer](https://github.com/fireschnupfen/RevitPythonServer)** Revit add-in, which embeds CPython + `revit-rpc` out of the box with a Revit ribbon UI and an interactive Transaction Safeguard toggle (no pyRevit required).
+# Pass safeguard_checker=True (default) for read-only rollback mode,
+# or safeguard_checker=False (or a ribbon toggle callback) to persist committed Transactions.
+start_background_server(__revit__, safeguard_checker=True)
+```
 
-#### Execute Scripts, Packages, GitHub Repos, or `pytest` from Any Terminal
+#### Execute Scripts, Packages, GitHub Repos, or `pytest`
 ```bash
-pip install revit-rpc
-
-# Check active Revit RPC instances (port, Revit version, open document)
-python -m revit_rpc status
-
 # Run a local script or package directory with CLI arguments
 python -m revit_rpc count_walls.py --category OST_Doors
 
 # Run a GitHub repository directly in live Revit
 python -m revit_rpc "https://github.com/owner/repo" --category OST_Walls
 
-# Run inline Python code or pytest inside Revit
-python -m revit_rpc -c "result = doc.Title"
+# Run pytest suites inside Revit
 python -m revit_rpc -m pytest tests/
 ```
 
@@ -92,7 +94,7 @@ pip install revit-da-runner
 python -m revit_da_runner --configure
 
 # Run the exact same script or GitHub repo against an ACC Cloud Model or local .rvt file
-python -m revit_da_runner -m "https://acc.autodesk.eu/docs/files/projects/..." -s count_walls.py -- --category OST_Doors
+python -m revit_da_runner -m "https://acc.autodesk.eu/docs/files/projects/..." -s count_walls.py --no-download -- --category OST_Doors
 python -m revit_da_runner -m sample.rvt -s "https://github.com/owner/repo" --download -o result.rvt
 ```
 
@@ -102,7 +104,7 @@ python -m revit_da_runner -m sample.rvt -s "https://github.com/owner/repo" --dow
 
 This repository includes ready-to-use, agent-agnostic `SKILL.md` definitions under [`skills/`](skills/) that you can drop into Claude Code, Cursor, Codex, or Antigravity:
 
-* **[`skills/revit-rpc`](skills/revit-rpc/SKILL.md):** Teaches agents the `SPEC.md` builtins, live multi-instance Revit targeting, `pytest` execution inside Revit, and automatic cross-version dependency staging.
+* **[`skills/revit-rpc`](skills/revit-rpc/SKILL.md):** Teaches agents the `SPEC.md` builtins, Transaction Safeguard behavior, live multi-instance Revit targeting, `pytest` execution inside Revit, and automatic cross-version dependency staging.
 * **[`skills/revit-da-runner`](skills/revit-da-runner/SKILL.md):** Teaches agents headless cloud execution on APS Design Automation against ACC Cloud Models and local `.rvt` files.
 * **[`skills/revit-project-customizer`](skills/revit-project-customizer/SKILL.md):** End-to-end workflow for tailoring a base Revit Python GitHub repo on isolated project branches, testing live via `revit-rpc`, and handing off pinned URLs to `revit-da-runner` or webhooks.
 
@@ -112,6 +114,7 @@ This repository includes ready-to-use, agent-agnostic `SKILL.md` definitions und
 
 ```text
 revire/
+├── CHANGELOG.md                   # Release history
 ├── LICENSE                        # MIT License
 ├── SPEC.md                        # Canonical Revit Script Runtime Contract (v1)
 ├── packages/
@@ -122,7 +125,3 @@ revire/
 ├── docs/                          # Architecture notes & design proposals
 └── skills/                        # Agent-agnostic SKILL.md files for AI coding assistants
 ```
-
-### Recommended GitHub Repository Metadata
-* **Description:** `Write Python once, run in live Autodesk Revit (revit-rpc) or APS Design Automation (revit-da-runner) over a shared runtime wire (revit-wire).`
-* **Topics:** `revit`, `revit-api`, `aps`, `design-automation`, `bim`, `autodesk-platform-services`, `python`, `mcp`

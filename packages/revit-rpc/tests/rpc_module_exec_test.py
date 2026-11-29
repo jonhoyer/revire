@@ -1,11 +1,12 @@
 """
 End-to-end tests for executing Python scripts, multi-file packages (`__main__.py`),
-GitHub repositories, `-m` CLI modules, live NDJSON streaming, and incremental
-content-addressed remote staging (`POST /stage`) over a real `ThreadingHTTPServer`.
+GitHub repositories, `-m` CLI modules, `run_module` disambiguation, live NDJSON streaming,
+and incremental content-addressed remote staging (`POST /stage`) over a real hermetic `ThreadingHTTPServer`.
 """
 import io
+import os
+import socket
 import threading
-import time
 import zipfile
 from unittest.mock import patch
 
@@ -13,23 +14,73 @@ import pytest
 
 from revit_rpc import client as client_module, loading, run, run_module, server as server_module
 
-_PORT = 9198
+
+def _pick_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 @pytest.fixture(scope="module", autouse=True)
-def http_server():
+def http_server(tmp_path_factory):
+    cfg_dir = tmp_path_factory.mktemp("hermetic_rpc_cfg")
+    cfg_path = cfg_dir / "config.json"
+    prev_cfg_env = os.environ.get("REVIT_RPC_CONFIG_PATH")
+    prev_bind_env = os.environ.get("REVIT_RPC_BIND_HOST")
+    prev_host_env = os.environ.get("REVIT_RPC_HOST")
+    prev_port_env = os.environ.get("REVIT_RPC_PORT")
+    prev_tok_env = os.environ.get("REVIT_RPC_TOKEN")
+
+    os.environ["REVIT_RPC_CONFIG_PATH"] = str(cfg_path)
+    os.environ.pop("REVIT_RPC_BIND_HOST", None)
+    os.environ.pop("REVIT_RPC_HOST", None)
+    os.environ.pop("REVIT_RPC_PORT", None)
+    os.environ.pop("REVIT_RPC_TOKEN", None)
+
+    port = _pick_free_port()
     original_port = client_module.PORT
-    client_module.PORT = _PORT
-    t = threading.Thread(target=server_module._serve, args=("127.0.0.1", _PORT), daemon=True)
+    original_host = client_module.HOST
+    client_module.HOST = "127.0.0.1"
+    client_module.PORT = port
+    server_module._stop_server.clear()
+
+    stop_evt = threading.Event()
+    ready_evt = threading.Event()
+    t = threading.Thread(
+        target=server_module._serve,
+        kwargs={
+            "host": "127.0.0.1",
+            "port": port,
+            "auto_increment": True,
+            "stop_event": stop_evt,
+            "poll_interval": 0.05,
+            "ready_event": ready_evt,
+        },
+        daemon=True,
+    )
     t.start()
-    time.sleep(0.3)
+    assert ready_evt.wait(timeout=5.0)
+    bound_port = server_module._active_port or port
+    client_module.PORT = bound_port
+
     try:
-        yield
+        yield bound_port
     finally:
-        if server_module._httpd is not None:
-            server_module._httpd.shutdown()
-            server_module._httpd = None
+        stop_evt.set()
+        t.join(timeout=2.0)
         client_module.PORT = original_port
+        client_module.HOST = original_host
+        for key, prev_val in (
+            ("REVIT_RPC_CONFIG_PATH", prev_cfg_env),
+            ("REVIT_RPC_BIND_HOST", prev_bind_env),
+            ("REVIT_RPC_HOST", prev_host_env),
+            ("REVIT_RPC_PORT", prev_port_env),
+            ("REVIT_RPC_TOKEN", prev_tok_env),
+        ):
+            if prev_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev_val
 
 
 @pytest.fixture(autouse=True)
@@ -39,8 +90,8 @@ def _clean_state():
     loading.purge_user_modules()
 
 
-def test_run_executes_package_main_with_relative_imports_and_sys_argv(tmp_path):
-    """Verify `run` executes a package's `__main__.py` with working relative/absolute imports and `sys.argv`."""
+def test_run_executes_package_main_with_relative_imports_and_sys_argv(tmp_path, monkeypatch):
+    """Verify `run` and legacy `run_module('./pkg')` execute a package's `__main__.py`."""
     project_dir = tmp_path / "sample_project"
     pkg_dir = project_dir / "sample_pkg"
     pkg_dir.mkdir(parents=True)
@@ -71,13 +122,33 @@ def test_run_executes_package_main_with_relative_imports_and_sys_argv(tmp_path):
         res = run(str(project_dir), cli_args=["--factor", "7"])
     assert res == "1.0:70"
     assert "Running sample_pkg main" in out_buf.getvalue()
+
+    # Explicit absolute path and `./` relative path continue to work via `run_module`
     assert run_module(str(pkg_dir)) == "1.0:40"
+    monkeypatch.chdir(project_dir)
+    assert run_module("./sample_pkg") == "1.0:40"
+
+
+def test_run_module_treats_bare_dotted_name_as_module_independent_of_cwd(tmp_path, monkeypatch):
+    """Verify `run_module('pytest')` dispatches `is_module=True` even when `./pytest` exists in `cwd` (Issue 7.2)."""
+    decoy_dir = tmp_path / "pytest"
+    decoy_dir.mkdir()
+    (decoy_dir / "__main__.py").write_text("result = 'decoy_dir_should_not_run'\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    with patch.object(client_module, "run", return_value=0) as mock_run:
+        assert run_module("pytest", cli_args=["-q"]) == 0
+        mock_run.assert_called_once()
+        assert mock_run.call_args.args[0] == "pytest"
+        assert mock_run.call_args.kwargs["is_module"] is True
+
+    with patch.object(client_module, "run", return_value="dir-ok") as mock_dir_run:
+        assert run_module("./pytest") == "dir-ok"
+        assert mock_dir_run.call_args.kwargs["is_module"] is False
 
 
 def test_run_resolves_site_packages_and_preserves_deps_across_calls(tmp_path):
-    """Verify dependencies installed into `.revit-rpc/site-packages` survive user module purges,
-    while edits to user package files hot-reload on the very next call.
-    """
+    """Verify dependencies installed into `.revit-rpc/site-packages` survive user module purges."""
     project_dir = tmp_path / "dep_project"
     pkg_dir = project_dir / "my_addon"
     pkg_dir.mkdir(parents=True)
@@ -144,12 +215,7 @@ def test_run_named_cli_module_with_system_exit(tmp_path):
 
 
 def test_remote_incremental_delta_sync_and_extra_files(tmp_path, monkeypatch):
-    """
-    Verify remote mode (`remote=True`) stages project files and `--file` inputs via `POST /stage`:
-      1. First run uploads all project files.
-      2. Second run with no edits uploads 0 files (`files_b64 == {}`).
-      3. Editing 1 file uploads only that 1 changed file!
-    """
+    """Verify remote mode (`remote=True`) stages project files and `--file` inputs via `POST /stage`."""
     server_cache = tmp_path / "server_cache"
     monkeypatch.setenv("REVIT_RPC_CACHE_DIR", str(server_cache))
 
@@ -170,6 +236,8 @@ def test_remote_incremental_delta_sync_and_extra_files(tmp_path, monkeypatch):
         encoding="utf-8",
     )
 
+    # Secret files in project_dir must NEVER be staged, while explicit extra_files outside project_dir ARE staged
+    (project_dir / ".env").write_text("SECRET_KEY=do_not_upload\n", encoding="utf-8")
     cfg_file = tmp_path / "config.json"
     cfg_file.write_text('{"scale": 3}', encoding="utf-8")
 
@@ -182,7 +250,6 @@ def test_remote_incremental_delta_sync_and_extra_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server_module, "_handle_stage_request", spy_stage)
 
-    # 1. First remote call uploads all 4 project files + config.json
     res1 = run(str(project_dir), extra_files=[str(cfg_file)], remote=True, install_deps=False)
     assert res1 == "A:10:3"
     assert len(stage_payloads) == 1
@@ -192,19 +259,76 @@ def test_remote_incremental_delta_sync_and_extra_files(tmp_path, monkeypatch):
         "rpkg/mod_b.py",
         "rpkg/__main__.py",
     }
+    assert ".env" not in stage_payloads[0]["manifest"]
+    assert list(stage_payloads[0]["extra_files"].keys()) == ["config.json"]
 
-    # 2. Second remote call with no edits sends 0 files in `files_b64`!
     res2 = run(str(project_dir), extra_files=[str(cfg_file)], remote=True, install_deps=False)
     assert res2 == "A:10:3"
     assert len(stage_payloads) == 2
     assert stage_payloads[1]["files_b64"] == {}
 
-    # 3. Edit only `rpkg/mod_b.py` -> next call uploads ONLY `rpkg/mod_b.py`!
     mod_b.write_text("VAL = 99\n", encoding="utf-8")
     res3 = run(str(project_dir), extra_files=[str(cfg_file)], remote=True, install_deps=False)
     assert res3 == "A:99:3"
     assert len(stage_payloads) == 3
     assert list(stage_payloads[2]["files_b64"].keys()) == ["rpkg/mod_b.py"]
+
+
+def test_stage_remote_target_rejects_unlisted_retry_paths_and_rechecks_link_containment(tmp_path, monkeypatch):
+    """
+    Exercise Issue 4.2 `/stage` `cache_miss` protections:
+      1. Rejects a `missing_files` entry not in `manifest` (e.g. `../../.env` or `.env`).
+      2. Rejects a `missing_extra_files` entry not in `extra_files_map`.
+      3. Rechecks `is_within_project_root` on retry so a manifest entry whose link target changes
+         outside `project_root` before retry is refused without reading the external file.
+    """
+    proj = tmp_path / "stage_sec_proj"
+    proj.mkdir()
+    mod_file = proj / "worker.py"
+    mod_file.write_text("X = 1\n", encoding="utf-8")
+    secret_outside = tmp_path / "outside_secret.txt"
+    secret_outside.write_text("TOP_SECRET", encoding="utf-8")
+
+    # Seed remote_state so initial `files_b64` is empty and file reads happen only on `cache_miss` retry
+    from revit_wire import compute_project_manifest
+
+    manifest = compute_project_manifest(str(proj))
+    base_url, _ = client_module._resolve_endpoint()
+    client_module._save_remote_state(str(proj), base_url, {"manifest": manifest, "dep_hash": None, "extra_files": {}})
+
+    # 1. Malicious server asks for `../../outside_secret.txt`
+    with patch.object(
+        client_module,
+        "_post",
+        return_value={"status": "cache_miss", "missing_files": ["../../outside_secret.txt"], "need_deps": False},
+    ):
+        with pytest.raises(RuntimeError, match="outside manifest"):
+            client_module.stage_remote_target(str(proj))
+
+    # 2. Malicious server asks for unknown extra file
+    with patch.object(
+        client_module,
+        "_post",
+        return_value={"status": "cache_miss", "missing_files": [], "missing_extra_files": ["id_rsa"]},
+    ):
+        with pytest.raises(RuntimeError, match="unknown extra file"):
+            client_module.stage_remote_target(str(proj))
+
+    # 3. Manifest entry `"worker.py"` resolves outside `project_root` on retry (link target swapped after manifest scan)
+    orig_within = client_module.is_within_project_root
+
+    def swapped_link_check(root, cand):
+        if os.path.basename(cand) == "worker.py":
+            return False
+        return orig_within(root, cand)
+
+    with patch.object(
+        client_module,
+        "_post",
+        return_value={"status": "cache_miss", "missing_files": ["worker.py"], "need_deps": False},
+    ), patch.object(client_module, "is_within_project_root", side_effect=swapped_link_check):
+        with pytest.raises(RuntimeError, match="outside project root on retry"):
+            client_module.stage_remote_target(str(proj))
 
 
 def test_run_github_repo_url_in_revit_rpc(tmp_path, monkeypatch):
@@ -249,12 +373,8 @@ def test_remote_falls_back_to_venv_pypi_packages_when_no_pyproject(tmp_path, mon
     with patch("revit_rpc.deps.discover_venv_pypi_packages", return_value=["fake-venv-pkg"]), patch(
         "revit_wire.packaging.run_wheelhouse_install", side_effect=fake_wheelhouse_install
     ) as install_mock:
-        # 1. First --remote call builds wheelhouse zip, uploads to server cache, and imports cleanly
         assert run(str(script_file), remote=True) == "hello-from-remote-venv-fallback"
         assert install_mock.call_count == 1
 
-        # 2. Second --remote call hits the remote server's content-addressed dep_hash cache (0 rebuilds!)
         assert run(str(script_file), remote=True) == "hello-from-remote-venv-fallback"
         assert install_mock.call_count == 1
-
-
