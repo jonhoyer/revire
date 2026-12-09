@@ -51,11 +51,11 @@ result = {"title": doc.Title, "count": len(elements)}
 ### 2. Run Live in Desktop Revit (`revit-rpc`)
 
 #### Primary Setup — Native `RevitPythonServer` MSI Installer
-1. Ensure a 64-bit **Python >= 3.10** installation is on Windows `PATH`, and install `revit-rpc` into that base Python environment (which Revit resolves at startup):
+1. Download and install the versioned **`RevitPythonServer.msi`** installer from **[RevitPythonServer Releases](https://github.com/fireschnupfen/RevitPythonServer/releases)** (bundles an isolated embedded CPython 3.13 runtime + `revit-rpc` for Revit 2022–2026; no host Python setup required inside Revit), then launch Autodesk Revit and open a model.
+2. Install `revit-rpc` in your local client environment (`Python >= 3.10`, `.venv`, or `uv`):
    ```powershell
-   python -m pip install revit-rpc
+   pip install revit-rpc
    ```
-2. Download and install the versioned **`RevitPythonServer.msi`** installer from **[RevitPythonServer Releases](https://github.com/fireschnupfen/RevitPythonServer/releases)**, then launch Autodesk Revit and open a model.
 3. Verify connectivity and inspect the open document from any terminal:
    ```bash
    python -m revit_rpc status

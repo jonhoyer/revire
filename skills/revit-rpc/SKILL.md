@@ -7,7 +7,7 @@ description: Execute plain Python scripts, multi-file packages (__main__.py), Gi
 
 Use `revit-rpc` whenever you need to inspect or modify an open Autodesk Revit model, run a Python script/package/GitHub repo inside live Revit, or execute `pytest` tests against Revit.
 
-> **Prerequisite:** Autodesk Revit must be running with the `revit-rpc` listener active—installed either via the native **[RevitPythonServer](https://github.com/fireschnupfen/RevitPythonServer)** MSI (with `revit-rpc` installed in the x64 Python >= 3.10 on `PATH`) or via a pyRevit CPython >= 3.10 `startup.py` calling `start_background_server(__revit__)`.
+> **Prerequisite:** Autodesk Revit must be running with the `revit-rpc` listener active—installed either via the native **[RevitPythonServer](https://github.com/fireschnupfen/RevitPythonServer)** MSI (which bundles an embedded CPython 3.13 runtime + `revit-rpc` inside Revit) or via a pyRevit CPython >= 3.10 `startup.py` calling `start_background_server(__revit__)`.
 
 ---
 

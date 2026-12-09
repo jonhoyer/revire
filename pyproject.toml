@@ -30,6 +30,7 @@ testpaths = [
 ]
 markers = [
     "revit: live integration test requiring a running Revit instance with the RPC server listening (select with '-m revit')",
+    "da: live integration test requiring APS Design Automation credentials and REVIRE_TEST_LOCAL_RVT (select with '-m da')",
 ]
-addopts = "-m 'not revit'"
+addopts = "-m 'not revit and not da'"
 
