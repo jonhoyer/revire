@@ -2,16 +2,16 @@
 
 Live HTTP RPC client, server, and CLI for executing plain Python scripts, multi-file packages (`__main__.py`), GitHub repositories, and `pytest` suites directly inside a running Autodesk Revit session (locally, over LAN/VPN/Tailscale, or via SSH port forwarding).
 
-Part of the **[`revire`](https://github.com/fireschnupfen/revire)** monorepo and compliant with the shared **[`SPEC.md`](https://github.com/fireschnupfen/revire/blob/HEAD/SPEC.md)** runtime contract (`Python >= 3.10`).
+Part of the **[`revire`](https://github.com/jonhoyer/revire)** monorepo and compliant with the shared **[`SPEC.md`](https://github.com/jonhoyer/revire/blob/HEAD/SPEC.md)** runtime contract (`Python >= 3.10`).
 
 ## Desktop Setup (Starting the Server Inside Revit)
 
 ### Primary Setup — Native `RevitPythonServer` MSI Installer
-1. Ensure a 64-bit **Python >= 3.10** installation is available as `python` on Windows `PATH` (the environment Revit resolves at startup), and install `revit-rpc` into that base environment:
+1. Download and install the versioned **`RevitPythonServer.msi`** from **[RevitPythonServer Releases](https://github.com/jonhoyer/RevitPythonServer/releases)** (bundles an isolated embedded CPython 3.13 runtime + `revit-rpc` for Revit 2022–2026; no host Python setup required inside Revit), then launch Autodesk Revit and open a model.
+2. Install `revit-rpc` in your client environment (`Python >= 3.10`, `.venv`, or `uv`):
    ```powershell
-   python -m pip install revit-rpc
+   pip install revit-rpc
    ```
-2. Download and install the versioned **`RevitPythonServer.msi`** from **[RevitPythonServer Releases](https://github.com/fireschnupfen/RevitPythonServer/releases)**, then launch Autodesk Revit and open a model.
 3. Verify discovery and read the open document's title:
    ```bash
    python -m revit_rpc status

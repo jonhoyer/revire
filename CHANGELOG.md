@@ -4,7 +4,7 @@ All notable changes to the `revire` monorepo (`revit-wire`, `revit-rpc`, and `re
 
 ## [1.0.0] - 2026-11-23
 
-Initial stable `1.0.0` public release of **`revit-wire`**, **`revit-rpc`**, and **`revit-da-runner`** (paired with the native **[RevitPythonServer](https://github.com/fireschnupfen/RevitPythonServer)** desktop MSI).
+Initial stable `1.0.0` public release of **`revit-wire`**, **`revit-rpc`**, and **`revit-da-runner`** (paired with the native **[RevitPythonServer](https://github.com/jonhoyer/RevitPythonServer)** desktop MSI).
 
 ### Breaking Changes from Pre-1.0 Drafts
 * **Python >= 3.10 Minimum:** Standardized `requires-python = ">=3.10"` across `revit-wire`, `revit-rpc`, and `revit-da-runner` (previously `>=3.8` / `>=3.9`).

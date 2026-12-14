@@ -364,7 +364,7 @@ def run_workitem(
     input_urn=None,
     input_auth_token=None,
     token_3legged=None,
-    timeout_seconds=900,
+    timeout_seconds=None,
     results_object_key="results.json",
     output_object_key="result.rvt",
     wait=True,
@@ -438,7 +438,7 @@ def run_workitem(
         raise RuntimeError(f"Failed to submit WorkItem ({status}): {resp}")
 
     workitem_id = resp["id"]
-    print(f"   WorkItem submitted! ID: {workitem_id}")
+    print(f"   WorkItem submitted! ID: {workitem_id}", flush=True)
 
     if not wait:
         return {
@@ -471,7 +471,7 @@ def run_workitem(
                 if queue_pos is not None and wi_status == "pending"
                 else ""
             )
-            print(f"   [WorkItem {workitem_id}] status: {wi_status} ({elapsed}s{queue_info})")
+            print(f"   [WorkItem {workitem_id}] status: {wi_status} ({elapsed}s{queue_info})", flush=True)
 
             if wi_status not in ("pending", "inprogress"):
                 report_url = poll_resp.get("reportUrl")

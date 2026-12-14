@@ -1,8 +1,8 @@
 # `revit-wire`
 
-Shared zero-dependency runtime contract ([`SPEC.md`](https://github.com/fireschnupfen/revire/blob/HEAD/SPEC.md)), `RemoteRevitError`, result envelope validation, GitHub & package target resolution, content-addressed SHA-256 manifest hashing, and ABI-targeted wheelhouse builder for [`revit-rpc`](https://pypi.org/project/revit-rpc/) and [`revit-da-runner`](https://pypi.org/project/revit-da-runner/).
+Shared zero-dependency runtime contract ([`SPEC.md`](https://github.com/jonhoyer/revire/blob/HEAD/SPEC.md)), `RemoteRevitError`, result envelope validation, GitHub & package target resolution, content-addressed SHA-256 manifest hashing, and ABI-targeted wheelhouse builder for [`revit-rpc`](https://pypi.org/project/revit-rpc/) and [`revit-da-runner`](https://pypi.org/project/revit-da-runner/).
 
-Part of the **[`revire`](https://github.com/fireschnupfen/revire)** monorepo.
+Part of the **[`revire`](https://github.com/jonhoyer/revire)** monorepo.
 
 ## Installation
 
@@ -15,7 +15,7 @@ pip install revit-wire
 ## Design Goals
 
 * **Zero third-party dependencies (`requires-python >= 3.10`):** Loads cleanly inside Autodesk Revit's CPython runtime as well as external CLI and serverless environments.
-* **Canonical Runtime Contract:** Provides `RemoteRevitError`, `validate_json_result`, `make_success_response`, and `make_error_response` enforcing the [`SPEC.md`](https://github.com/fireschnupfen/revire/blob/HEAD/SPEC.md) contract across live desktop Revit and APS Design Automation.
+* **Canonical Runtime Contract:** Provides `RemoteRevitError`, `validate_json_result`, `make_success_response`, and `make_error_response` enforcing the [`SPEC.md`](https://github.com/jonhoyer/revire/blob/HEAD/SPEC.md) contract across live desktop Revit and APS Design Automation.
 * **Unified Target & Dependency Packaging:** Resolves `.py` scripts, `__main__.py` packages, `src/` layouts, and GitHub URLs (cached by commit SHA), and builds ABI-targeted wheelhouses via `uv` or `pip`.
 
 ## Automatic Project Packaging Exclusions

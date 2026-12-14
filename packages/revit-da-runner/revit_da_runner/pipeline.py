@@ -94,7 +94,7 @@ def execute_pipeline(
     on_complete_url=None,
     save_local_artifacts=False,
     github_token=None,
-    timeout_seconds=900,
+    timeout_seconds=None,
     cli_args=None,
     force_cache=False,
     client_id=None,

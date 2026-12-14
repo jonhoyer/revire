@@ -2,7 +2,7 @@
 
 Stateless Autodesk Platform Services (APS) Design Automation for Revit runner + bundled `OmniScript` C# AppBundle (`Autodesk.Revit+2026` + embedded CPython `3.12.9`, requires `Python >= 3.10` on the client).
 
-Part of the **[`revire`](https://github.com/fireschnupfen/revire)** monorepo and compliant with the shared **[`SPEC.md`](https://github.com/fireschnupfen/revire/blob/HEAD/SPEC.md)** runtime contract — scripts and packages written for [`revit-rpc`](https://pypi.org/project/revit-rpc/) run unchanged in the cloud on APS Design Automation.
+Part of the **[`revire`](https://github.com/jonhoyer/revire)** monorepo and compliant with the shared **[`SPEC.md`](https://github.com/jonhoyer/revire/blob/HEAD/SPEC.md)** runtime contract — scripts and packages written for [`revit-rpc`](https://pypi.org/project/revit-rpc/) run unchanged in the cloud on APS Design Automation.
 
 ## Features
 * **Zero-import plain Python scripts & packages:** Run single `.py` scripts, multi-file packages (`__main__.py`), inline expressions/statements, or GitHub repository URLs against ACC / BIM 360 Cloud Models or local `.rvt` files.

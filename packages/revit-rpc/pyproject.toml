@@ -41,10 +41,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/fireschnupfen/revire"
-Repository = "https://github.com/fireschnupfen/revire"
-Documentation = "https://github.com/fireschnupfen/revire/tree/HEAD/packages/revit-rpc"
-Issues = "https://github.com/fireschnupfen/revire/issues"
+Homepage = "https://github.com/jonhoyer/revire"
+Repository = "https://github.com/jonhoyer/revire"
+Documentation = "https://github.com/jonhoyer/revire/tree/HEAD/packages/revit-rpc"
+Issues = "https://github.com/jonhoyer/revire/issues"
 
 [project.optional-dependencies]
 da = [
