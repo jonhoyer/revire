@@ -97,6 +97,8 @@ public class ExternalApplication : IExternalDBApplication
         Logger.Info("DesignAutomationReadyEvent triggered.");
         var workingDir = Directory.GetCurrentDirectory();
         var resultsJsonPath = Path.Combine(workingDir, DefaultResultsJsonName);
+        Document? doc = null;
+        bool openedByOmniScript = false;
 
         try
         {
@@ -113,7 +115,15 @@ public class ExternalApplication : IExternalDBApplication
             ExtractDependenciesIfPresent(workingDir);
 
             // 3. Open the target Revit Document (either Cloud Model via GUIDs or local input.rvt)
-            var doc = data.RevitDoc ?? OpenTargetDocument(rvtApp, workingDir, options);
+            if (data.RevitDoc != null)
+            {
+                doc = data.RevitDoc;
+            }
+            else
+            {
+                doc = OpenTargetDocument(rvtApp, workingDir, options);
+                openedByOmniScript = true;
+            }
             Logger.Info($"Opened Revit document: '{doc.Title}' (Revit {rvtApp.VersionNumber}, IsWorkshared={doc.IsWorkshared})");
 
             // 4. Resolve and initialize embedded Python runtime
@@ -201,6 +211,21 @@ public class ExternalApplication : IExternalDBApplication
             catch
             {
                 e.Succeeded = false;
+            }
+        }
+        finally
+        {
+            if (openedByOmniScript && doc is { IsValidObject: true })
+            {
+                try
+                {
+                    doc.Close(false);
+                    Logger.Info("Closed Revit document cleanly.");
+                }
+                catch (Exception closeEx)
+                {
+                    Logger.Warning($"Non-fatal warning closing Revit document: {closeEx.Message}");
+                }
             }
         }
     }
@@ -383,6 +408,10 @@ public class ExternalApplication : IExternalDBApplication
         try
         {
             var accessor = e.GetFailuresAccessor();
+            if (accessor == null || !accessor.IsValidObject || !accessor.IsActive())
+            {
+                return;
+            }
             accessor.DeleteAllWarnings();
             if (accessor.GetSeverity() == FailureSeverity.Error)
             {

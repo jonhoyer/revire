@@ -776,3 +776,62 @@ def test_cli_version_and_clean_error_exit(monkeypatch, capsys):
         cli_main(["-s", "s.py", "-m", "m.rvt"])
     assert err_exc.value.code == 1
     assert "boom" in capsys.readouterr().err
+
+
+def test_run_workitem_optional_result_and_clean_report_tail(tmp_path, monkeypatch):
+    submitted_payloads = []
+    sample_report = (
+        "[12/14/2026 11:23:41] [ERROR] Python script failed (RuntimeError): abort after commit\n"
+        "[12/14/2026 11:23:41] [WARN] Skipping model save/sync because Python script returned status='error'.\n"
+        "[12/14/2026 11:23:48] Error: Non-optional output [result.rvt] is missing.\n"
+        "[12/14/2026 11:23:49] Job finished with result FailedMissingOutput\n"
+        "[12/14/2026 11:23:49] Job Status:\n"
+        "{\n"
+        '  "status": "failedInstructions",\n'
+        '  "reportUrl": "https://dasprod-store.s3.amazonaws.com/report?X-Amz-Security-Token=SECRET_STS_TOKEN",\n'
+        '  "id": "wi-test-123"\n'
+        "}\n"
+    ).encode("utf-8")
+
+    def fake_api_request(method, url, token=None, json_body=None, **kwargs):
+        if method == "POST" and url.endswith("/workitems"):
+            submitted_payloads.append(json_body)
+            return 200, {"id": "wi-test-123", "status": "pending"}
+        if method == "GET" and url.endswith("/workitems/wi-test-123"):
+            return 200, {
+                "id": "wi-test-123",
+                "status": "failedInstructions",
+                "reportUrl": "https://dasprod-store.s3.amazonaws.com/report?X-Amz-Security-Token=SECRET_STS_TOKEN",
+            }
+        if method == "GET" and url.startswith("https://dasprod-store.s3.amazonaws.com/report"):
+            return 200, sample_report
+        raise AssertionError(f"Unexpected API call: {method} {url}")
+
+    monkeypatch.setattr(da_runner.da, "api_request", fake_api_request)
+    monkeypatch.setattr(da_runner.da.time, "sleep", lambda _: None)
+
+    report_file = tmp_path / "workitem_report.txt"
+    with pytest.raises(RuntimeError) as exc_info:
+        da_runner.da.run_workitem(
+            token_2legged="tok-2lo",
+            qualified_activity_id="nick.OmniScriptActivity+prod",
+            bucket_key="omniscript-test-bucket",
+            script_urn="urn:adsk.objects:os.object:omniscript-test-bucket/script.py",
+            execution_options={"isCloudModel": False, "syncWithCentral": False, "saveResultFile": True},
+            input_urn="urn:adsk.objects:os.object:omniscript-test-bucket/input.rvt",
+            save_report_path=str(report_file),
+        )
+
+    # 1. Bound `result` output argument must be marked `"optional": True` so skipped saves don't trigger FailedMissingOutput
+    assert len(submitted_payloads) == 1
+    result_arg = submitted_payloads[0]["arguments"]["result"]
+    assert result_arg["verb"] == "put"
+    assert result_arg["optional"] is True
+
+    # 2. Error message includes real Revit/DA log tail and omits the trailing Job Status JSON / S3 STS query token
+    err_text = str(exc_info.value)
+    assert f"report={report_file}" in err_text
+    assert "SECRET_STS_TOKEN" not in err_text
+    assert "Job Status:" not in err_text
+    assert "Skipping model save/sync" in err_text
+    assert report_file.is_file()

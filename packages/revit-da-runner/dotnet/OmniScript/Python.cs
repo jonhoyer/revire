@@ -33,6 +33,9 @@ public sealed class ScriptExecutionResult
 
     [JsonProperty("traceback", NullValueHandling = NullValueHandling.Ignore)]
     public string? Traceback { get; set; }
+
+    [JsonProperty("left_open_transaction", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? LeftOpenTransaction { get; set; }
 }
 
 public static class Python
@@ -158,6 +161,44 @@ def _run_omniscript_file(script_path):
     except BaseException as exc:
         _record_exception(exc, payload)
     finally:
+        left_open_tx = False
+        try:
+            cur_doc = getattr(builtins, 'doc', None)
+            if cur_doc is not None and bool(getattr(cur_doc, 'IsModifiable', False)):
+                left_open_tx = True
+                from Autodesk.Revit.DB import SubTransaction, Transaction
+                candidates = []
+                try:
+                    candidates.extend(list(namespace.values()))
+                except Exception:
+                    pass
+                try:
+                    candidates.extend(gc.get_objects())
+                except Exception:
+                    pass
+                seen_ids = set()
+                for tx_cls, cls_name in ((SubTransaction, 'SubTransaction'), (Transaction, 'Transaction')):
+                    for obj in candidates:
+                        oid = id(obj)
+                        if oid in seen_ids:
+                            continue
+                        try:
+                            if type(obj) is tx_cls or type(obj).__name__ == cls_name:
+                                seen_ids.add(oid)
+                                if getattr(obj, 'IsValidObject', False):
+                                    if obj.HasStarted():
+                                        obj.RollBack()
+                                    obj.Dispose()
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        if left_open_tx:
+            payload['left_open_transaction'] = True
+        try:
+            namespace.clear()
+        except Exception:
+            pass
         sys.argv = old_argv
         sys.stdout, sys.stderr = old_stdout, old_stderr
         payload['stdout'] = stdout_capture.getvalue()
@@ -306,7 +347,8 @@ def _run_omniscript_file(script_path):
                 Logger.Warning($"[Python stderr]{Environment.NewLine}{executionResult.Stderr.TrimEnd()}");
             }
 
-            bool leftOpen = doc.IsModifiable;
+            bool leftOpen = (executionResult.LeftOpenTransaction == true) || doc.IsModifiable;
+            executionResult.LeftOpenTransaction = null;
             if (leftOpen)
             {
                 cleanupAttempted = true;
@@ -336,6 +378,7 @@ def _run_omniscript_file(script_path):
                     executionResult.Status = "error";
                     executionResult.ErrorType = "TransactionError";
                     executionResult.Error = openTxMsg;
+                    executionResult.Result = null;
                 }
                 else
                 {

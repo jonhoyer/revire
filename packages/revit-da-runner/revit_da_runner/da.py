@@ -342,6 +342,19 @@ def ensure_da_infrastructure(token_2legged, client_id, update_bundle=False):
     return nickname, qualified_bundle_id, qualified_activity_id, bucket_key
 
 
+def _extract_report_tail(report_text, max_lines=25):
+    """Return the last `max_lines` of actual execution logs, stripping APS's trailing `Job Status:` JSON block."""
+    if not report_text:
+        return ""
+    lines = report_text.strip().splitlines()
+    for idx in range(len(lines) - 1, -1, -1):
+        if "Job Status:" in lines[idx]:
+            lines = lines[:idx]
+            break
+    tail_lines = lines[-max_lines:]
+    return "\n--- Report Tail ---\n" + "\n".join(tail_lines) if tail_lines else ""
+
+
 def cancel_workitem(token, workitem_id):
     print(f"\n   Cancelling remote WorkItem {workitem_id} on APS...")
     status, resp = api_request(
@@ -411,6 +424,7 @@ def run_workitem(
         arguments["result"] = {
             "url": output_urn,
             "verb": "put",
+            "optional": True,
             "headers": auth_header,
         }
 
@@ -475,8 +489,10 @@ def run_workitem(
 
             if wi_status not in ("pending", "inprogress"):
                 report_url = poll_resp.get("reportUrl")
+                report_saved = False
                 if report_url:
-                    print(f"   Downloading execution report from: {report_url}")
+                    short_report_url = report_url.split("?", 1)[0]
+                    print(f"   Downloading execution report from: {short_report_url}")
                     _, report_bytes = api_request("GET", report_url)
                     if report_bytes:
                         report_text = (
@@ -488,17 +504,21 @@ def run_workitem(
                             try:
                                 with open(save_report_path, "w", encoding="utf-8") as rf:
                                     rf.write(report_text)
+                                report_saved = True
                                 print(f"   Saved full report to: {save_report_path}")
                             except OSError:
                                 pass
 
                 if wi_status != "success":
-                    tail = ""
-                    if report_text:
-                        tail_lines = report_text.strip().splitlines()[-25:]
-                        tail = "\n--- Report Tail ---\n" + "\n".join(tail_lines)
+                    tail = _extract_report_tail(report_text)
+                    if report_saved:
+                        report_ref = f"report={save_report_path}"
+                    elif report_url and report_text:
+                        report_ref = f"reportUrl={report_url.split('?', 1)[0]}"
+                    else:
+                        report_ref = f"reportUrl={report_url}"
                     raise RuntimeError(
-                        f"WorkItem {workitem_id} ended with status '{wi_status}' (reportUrl={report_url}).{tail}"
+                        f"WorkItem {workitem_id} ended with status '{wi_status}' ({report_ref}).{tail}"
                     )
                 break
 
