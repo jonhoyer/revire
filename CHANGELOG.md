@@ -1,6 +1,27 @@
 # Changelog
 
-All notable changes to the `revire` monorepo (`revit-wire`, `revit-rpc`, and `revit-da-runner`) are documented in this file.
+All notable changes to the `revire` monorepo (`aps-wire`, `revit-wire`, `revit-rpc`, and `revit-da-runner`) are documented in this file.
+
+## [1.1.0] - 2026-12-18
+
+Extracted the standalone **`aps-wire`** package for lightweight Autodesk Platform Services (APS) / ACC / Forma scripting without bundling the 12 MB Revit AppBundle, and shipped Design Automation error-handling and transaction-cleanup fixes in **`revit-da-runner`**.
+
+### Added
+* **`aps-wire` (`1.1.0`):**
+  * Standalone, zero-bundle APS transport and OAuth package (`Python >= 3.10`, single runtime dependency: `keyring`) with CLI `aps-wire` (`--configure`, `--login`, `--sync-token`, `--version`).
+  * One-call `aps_request(...)` and `get_aps_headers(...)` supporting relative APS endpoint paths (`/construction/...`), query `params={...}`, `auth="3lo"` (default) or `auth="2lo"`, automatic one-time token refresh on `401 Unauthorized`, and idempotency-aware `429`/`5xx` retry backoff.
+  * Quiet library execution with thread-safe in-memory 2-legged token caching per `(client_id, scopes)` and ACC/Forma-safe default scopes (`"data:read data:write"` for 3LO; `"data:read data:write bucket:create bucket:read"` for 2LO, omitting `code:all`).
+  * Zero-friction keychain migration: reads primary `keyring` service `"aps-wire"` with transparent fallback to `"revit-da-runner"`, preserving wider scope grants across single-use 3-legged refresh rotations.
+  * Pure-stdlib SHA-256 OSS helpers (`aps_wire.oss`) and ACC / BIM 360 / Forma helpers (`parse_acc_url`, `fetch_dm_version_data`, `resolve_acc_download_url`).
+
+### Changed & Fixed
+* **`revit-da-runner` (`1.1.0`):**
+  * Refactored `revit_da_runner.auth`, `oss`, and `acc` to consume `aps-wire>=1.1.0,<2.0.0` while passing explicit Design Automation OAuth scopes (`code:all ...`) and re-exporting `aps_request`, `get_aps_headers`, `parse_acc_url`, and `parse_oss_urn`.
+  * Marked the WorkItem `result` output argument as `optional: True` so APS still uploads structured `results.json` instead of failing with `FailedMissingOutput` when `OmniScript` suppresses saving `result.rvt` after a script error.
+  * Fixed `OmniScript` (`Python.cs`, `ExternalApplication.cs`) to unwind and dispose leaked inner `SubTransaction` / `Transaction` objects on the Revit main thread, guard inactive `FailuresAccessor` callbacks, and cleanly close locally opened documents.
+  * Stripped trailing APS `Job Status:` JSON blocks and S3 STS query tokens from failure report tails, and parallelized `live_da_test.py` WorkItem queue execution.
+* **`revit-wire` (`1.1.0`) & `revit-rpc` (`1.1.0`):**
+  * Synchronized monorepo version bump to `1.1.0`, plus avoided blocking `socket.getfqdn` reverse-DNS lookups during `revit-rpc` server socket binding on Windows.
 
 ## [1.0.0] - 2026-11-23
 

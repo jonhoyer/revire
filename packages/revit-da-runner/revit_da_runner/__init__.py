@@ -2,28 +2,35 @@
 revit-da-runner: Stateless APS Design Automation for Revit Python runner and OmniScript AppBundle.
 Re-exports all public pipeline, auth, OSS, ACC, and DA helpers for both CLI and serverless hosts.
 """
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 from revit_wire import RemoteRevitError, normalize_dependency_list
 
 from .acc import (
     is_cloud_model_input,
+    parse_acc_url,
     resolve_acc_storage_urn,
     resolve_cloud_model,
     resolve_extra_files,
 )
 from .auth import (
     APS_BASE_URL,
+    DA_2LO_SCOPES,
+    DA_3LO_SCOPES,
     DA_BASE_URL,
     DATA_V1_URL,
     DEFAULT_CALLBACK_URL,
     KEYRING_SERVICE,
+    LEGACY_KEYRING_SERVICES,
     OSS_BASE_URL,
     TOKEN_CACHE_OBJECT_KEY,
     api_request,
+    aps_request,
+    clear_token_cache,
     configure_credentials,
     get_3legged_token,
     get_access_token,
+    get_aps_headers,
     is_headless_environment,
     load_dotenv,
     refresh_3legged_token,
@@ -53,6 +60,7 @@ from .oss import (
     ensure_state_bucket,
     get_signed_s3_download_url,
     get_state_bucket_key,
+    parse_oss_urn,
     upload_bytes_to_oss,
     upload_to_oss,
 )
@@ -70,16 +78,21 @@ __all__ = [
     "ALIAS",
     "APPBUNDLE_NAME",
     "APS_BASE_URL",
+    "DA_2LO_SCOPES",
+    "DA_3LO_SCOPES",
     "DA_BASE_URL",
     "DATA_V1_URL",
     "DEFAULT_CALLBACK_URL",
     "ENGINE",
     "KEYRING_SERVICE",
+    "LEGACY_KEYRING_SERVICES",
     "OSS_BASE_URL",
     "RemoteRevitError",
     "TOKEN_CACHE_OBJECT_KEY",
     "api_request",
+    "aps_request",
     "cancel_workitem",
+    "clear_token_cache",
     "cli_main",
     "configure_credentials",
     "download_bytes_from_oss",
@@ -95,6 +108,7 @@ __all__ = [
     "execute_pipeline",
     "get_3legged_token",
     "get_access_token",
+    "get_aps_headers",
     "get_bundle_zip_path",
     "get_nickname",
     "get_signed_s3_download_url",
@@ -104,6 +118,8 @@ __all__ = [
     "load_dotenv",
     "main",
     "normalize_dependency_list",
+    "parse_acc_url",
+    "parse_oss_urn",
     "refresh_3legged_token",
     "resolve_acc_storage_urn",
     "resolve_aps_credentials",
@@ -116,4 +132,3 @@ __all__ = [
     "upload_multipart_s3",
     "upload_to_oss",
 ]
-

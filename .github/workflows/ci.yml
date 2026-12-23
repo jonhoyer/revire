@@ -24,7 +24,7 @@ jobs:
       - name: Install workspace packages
         run: |
           python -m pip install --upgrade pip pytest
-          python -m pip install -e packages/revit-wire -e packages/revit-rpc -e packages/revit-da-runner
+          python -m pip install -e packages/aps-wire -e packages/revit-wire -e packages/revit-rpc -e packages/revit-da-runner
 
       - name: Run unit & conformance test suites
         run: python -m pytest
@@ -54,10 +54,11 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip build twine
+          python -m build packages/aps-wire --outdir dist/aps-wire
           python -m build packages/revit-wire --outdir dist/revit-wire
           python -m build packages/revit-rpc --outdir dist/revit-rpc
           python -m build packages/revit-da-runner --outdir dist/revit-da-runner
-          python -m twine check --strict dist/revit-wire/* dist/revit-rpc/* dist/revit-da-runner/*
+          python -m twine check --strict dist/aps-wire/* dist/revit-wire/* dist/revit-rpc/* dist/revit-da-runner/*
 
       - name: Verify OmniScript.bundle.zip and third-party notices in sdist and wheel
         shell: pwsh
@@ -98,8 +99,9 @@ jobs:
         run: |
           py -3.10 -m venv "$env:RUNNER_TEMP\venv310"
           & "$env:RUNNER_TEMP\venv310\Scripts\python.exe" -m pip install --upgrade pip
-          & "$env:RUNNER_TEMP\venv310\Scripts\python.exe" -m pip install --no-index --find-links dist/revit-wire --find-links dist/revit-rpc revit-wire==1.0.0 revit-rpc==1.0.0
-          & "$env:RUNNER_TEMP\venv310\Scripts\python.exe" -m pip install --find-links dist/revit-wire --find-links dist/revit-da-runner revit-da-runner==1.0.0
+          $wheels = Get-ChildItem dist/*/*.whl | Select-Object -ExpandProperty FullName
+          & "$env:RUNNER_TEMP\venv310\Scripts\python.exe" -m pip install $wheels
           & "$env:RUNNER_TEMP\venv310\Scripts\python.exe" -m pip check
+          & "$env:RUNNER_TEMP\venv310\Scripts\aps-wire.exe" --version
           & "$env:RUNNER_TEMP\venv310\Scripts\revit-rpc.exe" --version
           & "$env:RUNNER_TEMP\venv310\Scripts\revit-da-runner.exe" --version

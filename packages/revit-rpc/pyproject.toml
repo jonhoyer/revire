@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "revit-rpc"
-version = "1.0.0"
+version = "1.1.0"
 description = "Live HTTP RPC bridge, CLI, and remote staging runner for executing Python scripts, packages, and GitHub repositories inside Autodesk Revit."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -37,7 +37,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "revit-wire>=1.0.0,<2.0.0",
+    "revit-wire>=1.1.0,<2.0.0",
 ]
 
 [project.urls]
@@ -48,7 +48,7 @@ Issues = "https://github.com/jonhoyer/revire/issues"
 
 [project.optional-dependencies]
 da = [
-    "revit-da-runner>=1.0.0,<2.0.0",
+    "revit-da-runner>=1.1.0,<2.0.0",
 ]
 dev = [
     "pytest>=7.0",

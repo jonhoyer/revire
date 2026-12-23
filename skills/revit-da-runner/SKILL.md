@@ -26,7 +26,7 @@ Use `revit-da-runner` to execute Python scripts, packages (`__main__.py`), or Gi
 
 ## 2. Authentication & Credentials
 
-* Reads `APS_CLIENT_ID` and `APS_CLIENT_SECRET` from `os.environ` or the OS native credential store (`keyring` under service `"revit-da-runner"`).
+* Reads `APS_CLIENT_ID` and `APS_CLIENT_SECRET` from `os.environ` or the OS native credential store (`keyring` under service `"aps-wire"`, with transparent fallback read from `"revit-da-runner"`).
 * On an interactive terminal, if credentials are not yet configured, `revit-da-runner` automatically prompts once and saves them to the OS keychain.
 * To update stored credentials explicitly:
   ```bash

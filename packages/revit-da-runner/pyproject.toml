@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "revit-da-runner"
-version = "1.0.0"
+version = "1.1.0"
 description = "Stateless APS Design Automation for Revit Python runner and OmniScript AppBundle with content-addressed OSS caching and OS keychain auth."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -38,8 +38,8 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "revit-wire>=1.0.0,<2.0.0",
-    "keyring>=24.0.0",
+    "revit-wire>=1.1.0,<2.0.0",
+    "aps-wire>=1.1.0,<2.0.0",
 ]
 
 [project.urls]

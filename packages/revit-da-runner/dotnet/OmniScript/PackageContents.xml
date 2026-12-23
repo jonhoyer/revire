@@ -4,7 +4,7 @@
   AutodeskProduct="Revit"
   ProductType="Application"
   Name="OmniScript"
-  AppVersion="1.0.0"
+  AppVersion="1.1.0"
   Description="Universal Python Execution Engine for Revit Design Automation"
   Author="Jonas Hoyer">
   <CompanyDetails Name="Jonas Hoyer" />

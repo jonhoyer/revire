@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "revit-wire"
-version = "1.0.0"
+version = "1.1.0"
 description = "Shared runtime contract, target/GitHub resolution, content-addressed manifest hashing, and ABI wheelhouse builder for revit-rpc and revit-da-runner."
 readme = "README.md"
 requires-python = ">=3.10"

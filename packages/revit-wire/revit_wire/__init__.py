@@ -2,7 +2,7 @@
 revit-wire: Shared runtime contract, target/GitHub resolution, content-addressed
 manifest hashing, and ABI wheelhouse builder for `revit-rpc` and `revit-da-runner`.
 """
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 from .protocol import (
     RemoteRevitError,

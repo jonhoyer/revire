@@ -7,7 +7,7 @@ inside a running Autodesk Revit session over HTTP/NDJSON with real-time
 `stdout`/`stderr` streaming and incremental remote file staging.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 try:
     from Autodesk.Revit.UI import ExternalEvent, IExternalEventHandler

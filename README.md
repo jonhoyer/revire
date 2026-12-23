@@ -1,4 +1,4 @@
-# `revire` — Python Runtime & Runners for Autodesk Revit (`revit-rpc`, `revit-da-runner`, `revit-wire`)
+# `revire` — Python Runtime & Runners for Autodesk Revit & APS (`revit-rpc`, `revit-da-runner`, `revit-wire`, `aps-wire`)
 
 > **Write Python once. Run it live in desktop Autodesk Revit (`revit-rpc`) or headless in the cloud on APS Design Automation (`revit-da-runner`).**
 
@@ -17,8 +17,9 @@ Whether you are iterating live against an open Revit session on your desktop (or
 | PyPI Package | Import Name | Purpose |
 | :--- | :--- | :--- |
 | **[`revit-wire`](packages/revit-wire)** | `revit_wire` | Pure-stdlib runtime contract ([`SPEC.md`](SPEC.md)), `RemoteRevitError`, result envelope validation, GitHub/package target resolution, per-file SHA-256 manifest hashing, and ABI-targeted dependency wheelhouse builder (`Python >= 3.10`). |
+| **[`aps-wire`](packages/aps-wire)** | `aps_wire` | Lightweight, zero-bundle APS OAuth (2LO in-memory cache + app-scoped 3LO OS keychain), `aps_request` HTTP retry/auto-refresh transport, content-addressed OSS helpers, and ACC / Docs / Forma URL & Data Management helpers (`Python >= 3.10`). |
 | **[`revit-rpc`](packages/revit-rpc)** | `revit_rpc` | Live Revit HTTP RPC client, server, and CLI. Features real-time `stdout`/`stderr` console streaming, unbounded batch execution, GitHub URL execution, and incremental content-addressed remote file/dependency staging over SSH/HTTP tunnels (`Python >= 3.10`). |
-| **[`revit-da-runner`](packages/revit-da-runner)** | `revit_da_runner` | Stateless APS Design Automation for Revit 2026 runner + bundled `OmniScript` C# AppBundle (CPython 3.12). Supports ACC Cloud Models & local `.rvt` files, content-addressed OSS caching, and OS keychain (`keyring`) + `os.environ` authentication (`Python >= 3.10`). |
+| **[`revit-da-runner`](packages/revit-da-runner)** | `revit_da_runner` | Stateless APS Design Automation for Revit 2026 runner + bundled `OmniScript` C# AppBundle (CPython 3.12). Built on `revit-wire` and `aps-wire` to run against ACC Cloud Models & local `.rvt` files (`Python >= 3.10`). |
 
 ---
 
@@ -98,6 +99,19 @@ python -m revit_da_runner -m "https://acc.autodesk.eu/docs/files/projects/..." -
 python -m revit_da_runner -m sample.rvt -s "https://github.com/owner/repo" --download -o result.rvt
 ```
 
+### 4. Standalone ACC / Forma / APS API Scripting (`aps-wire`)
+When you only need APS OAuth, ACC Issues/RFIs/Docs, Forma, or OSS without downloading the Revit AppBundle:
+```python
+from aps_wire import aps_request, parse_acc_url
+
+proj = parse_acc_url("https://acc.autodesk.eu/docs/files/projects/...")
+status, issues = aps_request(
+    "GET",
+    f"/construction/issues/v1/projects/{proj['project_id']}/issues",
+    params={"filter[status]": "open"},
+)
+```
+
 ---
 
 ## AI Coding Agent Skills (`skills/`)
@@ -118,6 +132,7 @@ revire/
 ├── LICENSE                        # MIT License
 ├── SPEC.md                        # Canonical Revit Script Runtime Contract (v1)
 ├── packages/
+│   ├── aps-wire/                  # Lightweight APS OAuth, aps_request, OSS & ACC/Forma helpers
 │   ├── revit-wire/                # Shared pure-stdlib protocol & packaging core
 │   ├── revit-rpc/                 # Live Revit HTTP RPC client, server & CLI
 │   └── revit-da-runner/           # APS Design Automation runner + OmniScript C# AppBundle

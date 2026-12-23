@@ -8,6 +8,7 @@ import queue
 import random
 import shutil
 import socket
+import socketserver
 import string
 import sys
 import tempfile
@@ -136,7 +137,10 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             except OSError:
                 pass
-        return super().server_bind()
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host or "127.0.0.1")
+        self.server_port = int(port)
 
     def _trigger_rebind(self):
         if not self._watch_config or self._rebind_requested or self._shutdown_triggered:

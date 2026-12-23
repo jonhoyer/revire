@@ -20,20 +20,34 @@ from unittest.mock import patch
 
 import pytest
 
+import aps_wire
+from aps_wire import auth as aps_auth, oss as aps_oss
 import revit_da_runner as da_runner
 from revit_da_runner import (
+    aps_request,
     auth,
     cli_main,
     da,
     ensure_dependencies_layer,
     ensure_oss_file_cached,
     ensure_oss_script_cached,
+    get_aps_headers,
     get_bundle_zip_path,
     oss,
+    parse_acc_url,
     pipeline,
     resolve_aps_credentials,
     resolve_output_model_path,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_aps_caches():
+    da_runner.clear_token_cache()
+    aps_oss._STATE_BUCKET_READY.clear()
+    yield
+    da_runner.clear_token_cache()
+    aps_oss._STATE_BUCKET_READY.clear()
 
 
 def _pick_free_port():
@@ -47,8 +61,8 @@ def test_resolve_aps_credentials_from_env_and_keyring(monkeypatch):
     monkeypatch.delenv("APS_CLIENT_SECRET", raising=False)
 
     store = {"APS_CLIENT_ID": "key_id_123", "APS_CLIENT_SECRET": "key_sec_456"}
-    monkeypatch.setattr(auth, "_keyring_get", lambda k: store.get(k))
-    monkeypatch.setattr(auth, "load_dotenv", lambda *a, **kw: None)
+    monkeypatch.setattr(aps_auth, "_keyring_get", lambda k: store.get(k))
+    monkeypatch.setattr(aps_auth, "load_dotenv", lambda *a, **kw: None)
 
     cid, csecret = resolve_aps_credentials(interactive=False)
     assert (cid, csecret) == ("key_id_123", "key_sec_456")
@@ -62,11 +76,11 @@ def test_resolve_aps_credentials_from_env_and_keyring(monkeypatch):
 def test_resolve_aps_credentials_auto_prompts_and_saves_to_keyring(monkeypatch):
     monkeypatch.delenv("APS_CLIENT_ID", raising=False)
     monkeypatch.delenv("APS_CLIENT_SECRET", raising=False)
-    monkeypatch.setattr(auth, "load_dotenv", lambda *a, **kw: None)
+    monkeypatch.setattr(aps_auth, "load_dotenv", lambda *a, **kw: None)
 
     saved = {}
-    monkeypatch.setattr(auth, "_keyring_get", lambda k: saved.get(k))
-    monkeypatch.setattr(auth, "_keyring_set", lambda k, v: saved.__setitem__(k, v))
+    monkeypatch.setattr(aps_auth, "_keyring_get", lambda k: saved.get(k))
+    monkeypatch.setattr(aps_auth, "_keyring_set", lambda k, v: saved.__setitem__(k, v))
 
     with patch("builtins.input", return_value="prompted_id"), patch(
         "getpass.getpass", return_value="prompted_secret"
@@ -86,7 +100,7 @@ def test_api_request_idempotent_retries_and_single_attempt_posts(monkeypatch):
       - S3 binary `PUT`/`GET` in `oss.py` pass `timeout=300`.
     """
     slept = []
-    monkeypatch.setattr(auth.time, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(aps_auth.time, "sleep", lambda s: slept.append(s))
 
     def make_http_err(code, body=b"transient", retry_after=None):
         hdrs = Message()
@@ -178,7 +192,7 @@ def test_api_request_idempotent_retries_and_single_attempt_posts(monkeypatch):
             return 200, b"RVT_BYTES"
         return 200, {"objectId": "urn:adsk.objects:os.object:bkt/obj"}
 
-    monkeypatch.setattr(oss, "api_request", fake_api_req)
+    monkeypatch.setattr(aps_oss, "api_request", fake_api_req)
     oss.upload_bytes_to_oss("tok", "bkt", "obj", b"123")
     oss.download_bytes_from_oss("tok", "bkt", "obj")
     assert ("PUT", "https://s3.example/put", 300) in recorded_timeouts
@@ -195,8 +209,8 @@ def test_3lo_app_scoped_keyring_isolation_legacy_ignore_and_fallback(tmp_path, m
     """
     monkeypatch.setenv("REVIT_WIRE_CACHE_DIR", str(tmp_path))
     kr_store = {}
-    monkeypatch.setattr(auth, "_keyring_get", lambda k: kr_store.get(k))
-    monkeypatch.setattr(auth, "_keyring_set", lambda k, v: kr_store.__setitem__(k, v))
+    monkeypatch.setattr(aps_auth, "_keyring_get", lambda k: kr_store.get(k))
+    monkeypatch.setattr(aps_auth, "_keyring_set", lambda k, v: kr_store.__setitem__(k, v))
 
     # Create legacy unscoped `token_cache.json` with unknown app ownership
     legacy_file = tmp_path / "token_cache.json"
@@ -238,8 +252,8 @@ def test_3lo_app_scoped_keyring_isolation_legacy_ignore_and_fallback(tmp_path, m
     def broken_kr_set(k, v):
         raise RuntimeError("No keyring backend")
 
-    monkeypatch.setattr(auth, "_keyring_set", broken_kr_set)
-    monkeypatch.setattr(auth, "_keyring_get", lambda k: None)
+    monkeypatch.setattr(aps_auth, "_keyring_set", broken_kr_set)
+    monkeypatch.setattr(aps_auth, "_keyring_get", lambda k: None)
     auth._save_local_token_cache(
         "client_app_C",
         {"access_token": "acc_C", "refresh_token": "ref_C", "expires_at": 4000000000},
@@ -270,21 +284,27 @@ def test_oauth_state_validation_html_escaping_local_only_login_and_2lo_scope(tmp
         captured_2lo["data"] = kw.get("data", b"").decode("utf-8")
         return 200, {"access_token": "tok_2lo"}
 
-    with patch.object(auth, "api_request", side_effect=fake_2lo_req):
+    with patch.object(aps_auth, "api_request", side_effect=fake_2lo_req):
         assert auth.get_access_token("cid", "csec") == "tok_2lo"
     assert "bucket%3Adelete" not in captured_2lo["data"] and "bucket:delete" not in captured_2lo["data"]
+    assert "code%3Aall" in captured_2lo["data"] or "code:all" in captured_2lo["data"]
 
     # 2. Exercise live `_OAuthCallbackHandler`: state mismatch, XSS error escaping, and valid login
     kr_store = {}
-    monkeypatch.setattr(auth, "_keyring_get", lambda k: kr_store.get(k))
-    monkeypatch.setattr(auth, "_keyring_set", lambda k, v: kr_store.__setitem__(k, v))
+    monkeypatch.setattr(aps_auth, "_keyring_get", lambda k: kr_store.get(k))
+    monkeypatch.setattr(aps_auth, "_keyring_set", lambda k, v: kr_store.__setitem__(k, v))
     oss_writes = []
-    monkeypatch.setattr(auth, "_save_cloud_token_cache", lambda *a, **kw: oss_writes.append(a))
+    monkeypatch.setattr(aps_auth, "_save_cloud_token_cache", lambda *a, **kw: oss_writes.append(a))
 
-    # Bypass idp pre-check network call (verifying URLError resilience!)
+    # Bypass idp pre-check network call (verifying URLError resilience!) without poisoning global _opener
+    real_opener = urllib.request.build_opener()
+
     class FailingOpener:
-        def open(self, url, timeout=10):
-            raise urllib.error.URLError("offline precheck")
+        def open(self, fullurl, data=None, timeout=10):
+            url_s = fullurl.full_url if hasattr(fullurl, "full_url") else str(fullurl)
+            if "autodesk.com" in url_s:
+                raise urllib.error.URLError("offline precheck")
+            return real_opener.open(fullurl, data=data, timeout=timeout)
 
     monkeypatch.setattr(urllib.request, "build_opener", lambda *a: FailingOpener())
 
@@ -304,7 +324,7 @@ def test_oauth_state_validation_html_escaping_local_only_login_and_2lo_scope(tmp
         bg_threads.append(th)
         th.start()
 
-    monkeypatch.setattr(auth.webbrowser, "open", hit_bad_state)
+    monkeypatch.setattr(aps_auth.webbrowser, "open", hit_bad_state)
     with pytest.raises(RuntimeError, match="Invalid or missing OAuth state"):
         auth.get_3legged_token("cid_1", "csec_1", callback_url=f"http://127.0.0.1:{cb_port1}/", headless=False)
     for th in bg_threads:
@@ -332,7 +352,7 @@ def test_oauth_state_validation_html_escaping_local_only_login_and_2lo_scope(tmp
         bg_threads.append(th)
         th.start()
 
-    monkeypatch.setattr(auth.webbrowser, "open", hit_xss_error)
+    monkeypatch.setattr(aps_auth.webbrowser, "open", hit_xss_error)
     with pytest.raises(RuntimeError):
         auth.get_3legged_token("cid_1", "csec_1", callback_url=f"http://127.0.0.1:{cb_port2}/", headless=False)
     for th in bg_threads:
@@ -359,8 +379,8 @@ def test_oauth_state_validation_html_escaping_local_only_login_and_2lo_scope(tmp
         exchange_calls.append((method, url))
         return 200, {"access_token": "3lo_acc_ok", "refresh_token": "3lo_ref_ok", "expires_in": 3600}
 
-    monkeypatch.setattr(auth.webbrowser, "open", hit_valid_code)
-    with patch.object(auth, "api_request", side_effect=fake_token_exchange):
+    monkeypatch.setattr(aps_auth.webbrowser, "open", hit_valid_code)
+    with patch.object(aps_auth, "api_request", side_effect=fake_token_exchange):
         tok = auth.get_3legged_token(
             "cid_desktop",
             "csec_desktop",
@@ -386,8 +406,8 @@ def test_explicit_sync_token_errors_and_headless_refresh_rotation(tmp_path, monk
     monkeypatch.setenv("APS_CLIENT_ID", "cid_sync")
     monkeypatch.setenv("APS_CLIENT_SECRET", "csec_sync")
     kr_store = {}
-    monkeypatch.setattr(auth, "_keyring_get", lambda k: kr_store.get(k))
-    monkeypatch.setattr(auth, "_keyring_set", lambda k, v: kr_store.__setitem__(k, v))
+    monkeypatch.setattr(aps_auth, "_keyring_get", lambda k: kr_store.get(k))
+    monkeypatch.setattr(aps_auth, "_keyring_set", lambda k, v: kr_store.__setitem__(k, v))
 
     # 1. Access-token-only `APS_THREE_LEGGED_TOKEN` works for ordinary run, fails `--sync-token` when non-interactive
     monkeypatch.setenv("APS_THREE_LEGGED_TOKEN", "only_access_tok")
@@ -405,12 +425,12 @@ def test_explicit_sync_token_errors_and_headless_refresh_rotation(tmp_path, monk
     )
     monkeypatch.setattr(pipeline, "get_access_token", lambda *a, **kw: "tok_2lo")
     monkeypatch.setattr(
-        oss,
+        aps_oss,
         "ensure_state_bucket",
         lambda tok, cid: f"omniscript-state-{auth._app_short_hash(cid)}",
     )
     monkeypatch.setattr(
-        oss,
+        aps_oss,
         "upload_bytes_to_oss",
         lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("OSS S3 write failed")),
     )
@@ -421,11 +441,11 @@ def test_explicit_sync_token_errors_and_headless_refresh_rotation(tmp_path, monk
     # 3. Successful `--sync-token` writes to cloud state bucket; headless expired cache refreshes & persists rotated token
     cloud_bucket_objects = {}
 
-    def fake_upload_oss(tok, bkt, key, data_bytes, label=None):
+    def fake_upload_oss(tok, bkt, key, data_bytes, label=None, **kw):
         cloud_bucket_objects[(bkt, key)] = json.loads(data_bytes.decode("utf-8"))
         return f"urn:adsk.objects:os.object:{bkt}/{key}"
 
-    monkeypatch.setattr(oss, "upload_bytes_to_oss", fake_upload_oss)
+    monkeypatch.setattr(aps_oss, "upload_bytes_to_oss", fake_upload_oss)
     cli_main(["--sync-token"])
 
     expected_bkt = f"omniscript-state-{auth._app_short_hash('cid_sync')}"
@@ -434,12 +454,12 @@ def test_explicit_sync_token_errors_and_headless_refresh_rotation(tmp_path, monk
     # Expire cloud access token and run `get_3legged_token(headless=True)` -> rotates to `rotated_rt_2`!
     cloud_bucket_objects[(expected_bkt, "token_cache.json")]["expires_at"] = 0
     monkeypatch.setattr(
-        auth,
+        aps_auth,
         "_load_cloud_token_cache",
         lambda tok, cid: dict(cloud_bucket_objects[(expected_bkt, "token_cache.json")]),
     )
     monkeypatch.setattr(
-        auth,
+        aps_auth,
         "api_request",
         lambda method, url, **kw: (
             200,
@@ -639,7 +659,7 @@ def test_per_run_output_directories_explicit_output_and_no_download_conflict(tmp
 def test_content_addressed_oss_caching_for_scripts_and_models(tmp_path, monkeypatch):
     uploaded_keys = []
 
-    def fake_upload_bytes(token, bucket_key, object_key, data_bytes, label=None):
+    def fake_upload_bytes(token, bucket_key, object_key, data_bytes, label=None, **kw):
         uploaded_keys.append(object_key)
         return f"urn:adsk.objects:os.object:{bucket_key}/{object_key}"
 
@@ -652,8 +672,8 @@ def test_content_addressed_oss_caching_for_scripts_and_models(tmp_path, monkeypa
             return None
         return f"https://s3.example.com/{bucket_key}/{object_key}"
 
-    monkeypatch.setattr(da_runner.oss, "upload_bytes_to_oss", fake_upload_bytes)
-    monkeypatch.setattr(da_runner.oss, "get_signed_s3_download_url", fake_signed_download)
+    monkeypatch.setattr(aps_oss, "upload_bytes_to_oss", fake_upload_bytes)
+    monkeypatch.setattr(aps_oss, "get_signed_s3_download_url", fake_signed_download)
 
     script_bytes = b"result = 123\n"
     urn1 = ensure_oss_script_cached("tok", "bkt", script_bytes)
@@ -835,3 +855,13 @@ def test_run_workitem_optional_result_and_clean_report_tail(tmp_path, monkeypatc
     assert "Job Status:" not in err_text
     assert "Skipping model save/sync" in err_text
     assert report_file.is_file()
+
+
+def test_da_runner_reexports_aps_wire_helpers_and_overrides_da_scopes():
+    assert aps_request is aps_wire.aps_request
+    assert get_aps_headers is aps_wire.get_aps_headers
+    assert parse_acc_url is aps_wire.parse_acc_url
+    assert "code:all" in da_runner.DA_2LO_SCOPES
+    assert "code:all" in da_runner.DA_3LO_SCOPES
+    assert "code:all" not in aps_wire.DEFAULT_2LO_SCOPES
+    assert "code:all" not in aps_wire.DEFAULT_3LO_SCOPES

@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aps-wire"
+version = "1.1.0"
+description = "Lightweight Autodesk Platform Services (APS) OAuth (2LO/3LO OS keychain), HTTP retry transport, Object Storage Service (OSS), and ACC/Forma URL helpers."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Jonas Hoyer" },
+]
+keywords = [
+    "autodesk",
+    "aps",
+    "autodesk-platform-services",
+    "acc",
+    "autodesk-construction-cloud",
+    "forma",
+    "bim360",
+    "oss",
+    "revit",
+    "bim",
+    "aec",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "keyring>=24.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/jonhoyer/revire"
+Repository = "https://github.com/jonhoyer/revire"
+Documentation = "https://github.com/jonhoyer/revire/tree/HEAD/packages/aps-wire"
+Issues = "https://github.com/jonhoyer/revire/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+aps-wire = "aps_wire.cli:cli_main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["aps_wire*"]
