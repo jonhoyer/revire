@@ -13,6 +13,15 @@ Extracted the standalone **`aps-wire`** package for lightweight Autodesk Platfor
   * Quiet library execution with thread-safe in-memory 2-legged token caching per `(client_id, scopes)` and ACC/Forma-safe default scopes (`"data:read data:write"` for 3LO; `"data:read data:write bucket:create bucket:read"` for 2LO, omitting `code:all`).
   * Zero-friction keychain migration: reads primary `keyring` service `"aps-wire"` with transparent fallback to `"revit-da-runner"`, preserving wider scope grants across single-use 3-legged refresh rotations.
   * Pure-stdlib SHA-256 OSS helpers (`aps_wire.oss`), Model Derivative v2 wire primitives (`encode_derivative_urn`, `decode_derivative_urn`, `get_derivative_base_path`, `get_signed_derivative_download`, `download_derivative_bytes`, `download_derivative` via CloudFront `signedcookies`), and ACC / BIM 360 / Forma helpers (`parse_acc_url`, `fetch_dm_version_data`, `resolve_acc_download_url`).
+* **`revit-wire` (`1.1.0`):**
+  * Pure-stdlib NIST P-256 (`ES256` / RFC 6979) cryptographic bundle key generation, canonical manifest + wheelhouse signing, and verification (`revit_wire.signing`), directly interoperable with `.NET` `ECDsa` (`nistP256` IEEE P1363) without external crypto packages.
+  * Self-hosted **Forgejo / Gitea** repository URL resolution (`REVIT_WIRE_FORGEJO_HOSTS`, `FORGEJO_TOKEN`, `/src/branch/`, `/src/tag/`, `/src/commit/`, `/raw/`) cached by commit SHA alongside GitHub URLs.
+  * Deterministic hash-locked wheelhouse building via `requirements.lock` (`--require-hashes`), private index / offline wheelhouse mirror flags (`REVIT_WIRE_INDEX_URL`, `REVIT_WIRE_FIND_LINKS`, `REVIT_WIRE_NO_INDEX`), and archive-level `deps_zip_sha256` digests (`ensure_cached_wheelhouse_bundle`).
+  * Typed `RemoteRevitError` subclasses (`RevitUIBusyError`, `PolicyViolationError`, `SignatureVerificationError`, `SessionNotFoundError`, `AmbiguousSessionError`) and extended transaction metadata fields (`committed`, `rolled_back_by_safeguard`, `changes`, `warnings`).
+* **`revit-rpc` (`1.1.0`):**
+  * **Outbound WebSocket Hub (`revit_rpc.hub.RevitHub` & `ConnectedRevitSession`):** Zero-inbound-port multi-user workstation routing with Bearer token / custom JWT handshake authentication, automatic `256 KiB` frame chunking, live `session_state` tracking, `(machine_id, client_ip)` multi-machine disambiguation (`AmbiguousSessionError`), timeout `cancel` propagation, and lazy FastAPI `hub.router` integration.
+  * **Stateless Per-Call Execution Modes & Two-Phase Timeouts:** Added `--mode <read|write|dry-run>`, `--label <text>`, and `--start-timeout <sec>` (`RevitUIBusyError` when Revit's UI thread is blocked by an open modal dialog), plus Revit warning capture and C# `execution_guard` delegation.
+  * **Enterprise Workstation Security Policies & Signing CLI:** Added `revit-rpc keygen` and `revit-rpc sign`, `deps_zip_sha256` + `ES256` signature verification prior to disk extraction, `allow_adhoc_exec` / `write_policy` / `package_policy` enforcement, `server.enabled: false` outbound-only mode, nested `hub.*` / `server.*` / `security.*` configuration keys, and automatic `sys.path` pruning of stale cached wheelhouses.
 
 ### Changed & Fixed
 * **`revit-da-runner` (`1.1.0`):**
@@ -20,8 +29,8 @@ Extracted the standalone **`aps-wire`** package for lightweight Autodesk Platfor
   * Marked the WorkItem `result` output argument as `optional: True` so APS still uploads structured `results.json` instead of failing with `FailedMissingOutput` when `OmniScript` suppresses saving `result.rvt` after a script error.
   * Fixed `OmniScript` (`Python.cs`, `ExternalApplication.cs`) to unwind and dispose leaked inner `SubTransaction` / `Transaction` objects on the Revit main thread, guard inactive `FailuresAccessor` callbacks, and cleanly close locally opened documents.
   * Stripped trailing APS `Job Status:` JSON blocks and S3 STS query tokens from failure report tails, and parallelized `live_da_test.py` WorkItem queue execution.
-* **`revit-wire` (`1.1.0`) & `revit-rpc` (`1.1.0`):**
-  * Synchronized monorepo version bump to `1.1.0`, plus avoided blocking `socket.getfqdn` reverse-DNS lookups during `revit-rpc` server socket binding on Windows.
+* **`revit-rpc` (`1.1.0`):**
+  * Avoided blocking `socket.getfqdn` reverse-DNS lookups during `revit-rpc` server socket binding on Windows.
 
 ## [1.0.0] - 2026-11-23
 

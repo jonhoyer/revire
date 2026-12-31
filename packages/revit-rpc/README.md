@@ -93,12 +93,17 @@ python -m revit_rpc --target Hospital my_script.py
 | `REVIT_RPC_CACHE_DIR` | Override server staging cache directory |
 | `GITHUB_TOKEN` / `GH_TOKEN` | Token for fetching private GitHub repositories |
 
-### Python API
+### Python API & Outbound WebSocket Hub (`RevitHub`)
 ```python
-from revit_rpc import configure, discover_instances, exec_code, run, run_module
+from revit_rpc import RevitHub, configure, discover_instances, exec_code, run, run_module
 
-# Preferred entry point for .py scripts, package directories, and GitHub URLs
-data = run("count_walls.py", cli_args=["--category", "OST_Walls"])
+# Preferred entry point for .py scripts, package directories, and GitHub / Forgejo URLs
+data = run(
+    "count_walls.py",
+    cli_args=["--category", "OST_Walls"],
+    mode="read",          # "read" | "write" | "dry_run"
+    start_timeout=8.0,    # Fail fast with RevitUIBusyError if a modal dialog blocks Revit
+)
 
 # Inline expressions or statements
 title = exec_code("doc.Title")
@@ -109,6 +114,38 @@ exit_code = run_module("pytest", cli_args=["tests/"])
 # Configure persistent settings or discover running Revit instances
 instances = discover_instances()
 configure(host="127.0.0.1", port=9001)
+```
+
+#### Multi-User Outbound WebSocket Hub (`FastAPI` / Zero Inbound Workstation Ports)
+For multi-user office or cloud deployments where workstations initiate outbound `wss://` connections (`RevitPythonServer` `hub.url` + `hub.token`), mount `RevitHub` inside any FastAPI service:
+```python
+from fastapi import FastAPI
+from revit_rpc import AmbiguousSessionError, RevitHub
+
+app = FastAPI()
+hub = RevitHub(token="<256-bit-shared-secret>")  # or custom verify_token=async_jwt_verifier
+app.include_router(hub.router)                   # Exposes /ws for outbound workstation connections
+
+@app.post("/tools/tag-doors")
+async def tag_doors(user_email: str, machine_id: str | None = None):
+    session = hub.get_session(user_email, machine_id=machine_id)
+    return await session.run(
+        "./approved_tools/door_tagger",
+        mode="write",
+        label="Tag Doors",
+        start_timeout=8.0,
+        timeout=30.0,
+        raw_response=True,
+    )
+```
+
+#### Cryptographic Bundle Signing (`ES256` / NIST P-256)
+```bash
+# Generate an ES256 signing keypair (embed public_key in workstation policy.json trusted_public_keys)
+python -m revit_rpc keygen --out-private signing.pem --out-public signing.pub
+
+# Sign a project directory + hash-locked wheelhouse (writes .revit-rpc.sig)
+python -m revit_rpc sign ./approved_tools/door_tagger --key signing.pem
 ```
 
 ## Remote Access via SSH Tunnel

@@ -1,5 +1,6 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import errno
 import hashlib
 import json
@@ -11,9 +12,11 @@ import urllib.request
 
 from revit_wire import RemoteRevitError
 from revit_wire.packaging import (
+    compute_bytes_sha256,
     compute_deps_hash,
     compute_file_sha256,
     compute_project_manifest,
+    discover_project_lockfile,
     ensure_cached_wheelhouse_zip,
     find_client_distribution_spec,
     get_client_site_packages,
@@ -23,6 +26,8 @@ from revit_wire.packaging import (
     normalize_dependency_list,
     resolve_target,
 )
+from revit_wire.protocol import raise_for_error_envelope
+from revit_wire.signing import read_project_signature_file
 
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 9001
@@ -33,6 +38,48 @@ DEFAULT_DISCOVERY_COUNT = 10
 _autodetected_port_by_host = {}
 _runtime_info_by_url = {}
 _config_generation = 0
+
+_INT_CONFIG_LEAF_KEYS = {"port", "reconnect_max_seconds", "ping_interval_seconds"}
+_BOOL_CONFIG_LEAF_KEYS = {"enabled", "allow_adhoc_exec"}
+
+
+def _coerce_config_leaf_value(leaf_key, val):
+    if leaf_key in _INT_CONFIG_LEAF_KEYS:
+        return int(val)
+    if leaf_key in _BOOL_CONFIG_LEAF_KEYS:
+        if isinstance(val, bool):
+            return val
+        s = str(val).strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"Expected boolean value for '{leaf_key}', got {val!r}.")
+    return val
+
+
+def _deep_merge_dicts(base, overlay):
+    out = copy.deepcopy(base)
+    for k, v in (overlay or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_dicts(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def get_config_value(cfg, dotted_key, default=None):
+    """Retrieve a flat or dotted (`'hub.url'`, `'server.port'`) key from `cfg`."""
+    if not isinstance(cfg, dict) or not dotted_key:
+        return default
+    if dotted_key in cfg:
+        return cfg[dotted_key]
+    cur = cfg
+    for part in str(dotted_key).split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return default
+        cur = cur[part]
+    return cur
 
 
 def _normalize_client_host(host):
@@ -79,29 +126,40 @@ def _read_json_file(path):
 
 def load_config(include_project_local=True, cwd=None):
     """Load persistent configuration from global `config.json` and optional `<cwd>/.revit-rpc/config.json`."""
-    merged = {}
     global_cfg = _read_json_file(get_config_path(project_local=False, cwd=cwd))
-    merged.update(global_cfg)
+    merged = copy.deepcopy(global_cfg)
     if include_project_local:
         local_path = get_config_path(project_local=True, cwd=cwd)
         if os.path.abspath(local_path) != os.path.abspath(get_config_path(project_local=False, cwd=cwd)):
             local_cfg = _read_json_file(local_path)
-            merged.update(local_cfg)
+            merged = _deep_merge_dicts(merged, local_cfg)
     return merged
 
 
 def save_config(data, project_local=False, merge=True, cwd=None):
-    """Persist configuration values (`host`, `bind_host`, `port`, `url`, `token`) to `config.json`."""
+    """Persist flat or dotted (`hub.*`, `server.*`, `security.*`) configuration values to `config.json`."""
     path = get_config_path(project_local=project_local, cwd=cwd)
     current = _read_json_file(path) if merge else {}
     for k, v in (data or {}).items():
-        if v is None or v == "":
-            current.pop(k, None)
-        else:
-            if k == "port":
-                current[k] = int(v)
+        if "." in str(k):
+            parts = [p for p in str(k).split(".") if p]
+            target = current
+            for parent_part in parts[:-1]:
+                if not isinstance(target.get(parent_part), dict):
+                    target[parent_part] = {}
+                target = target[parent_part]
+            leaf = parts[-1]
+            if v is None or v == "":
+                target.pop(leaf, None)
             else:
-                current[k] = v
+                target[leaf] = _coerce_config_leaf_value(leaf, v)
+        else:
+            if v is None or v == "":
+                current.pop(k, None)
+            elif isinstance(v, dict) and isinstance(current.get(k), dict) and merge:
+                current[k] = _deep_merge_dicts(current[k], v)
+            else:
+                current[k] = _coerce_config_leaf_value(k, v)
     global _config_generation
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
@@ -182,11 +240,12 @@ def _write_stream(stream, text):
 
 def _resolve_endpoint(host=None, port=None, url=None, token=None, target_instance=None):
     cfg = load_config()
+    srv_cfg = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
 
     resolved_token = (
         token
         if token is not None
-        else (os.environ.get("REVIT_RPC_TOKEN") or cfg.get("token"))
+        else (os.environ.get("REVIT_RPC_TOKEN") or cfg.get("token") or srv_cfg.get("token"))
     )
 
     in_proc_host = HOST if HOST != _DEFAULT_HOST else None
@@ -214,6 +273,7 @@ def _resolve_endpoint(host=None, port=None, url=None, token=None, target_instanc
                 or os.environ.get("REVIT_RPC_PORT")
                 or _autodetected_port_by_host.get(h)
                 or cfg.get("port")
+                or srv_cfg.get("port")
                 or PORT
             )
             p = int(raw_p)
@@ -355,11 +415,7 @@ def _handle_response_envelope(response, streamed_stdout=False, streamed_stderr=F
         _write_stream(sys.stderr, f"WARNING: {warning}\n")
 
     if response.get("status") == "error":
-        raise RemoteRevitError(
-            response.get("error"),
-            response.get("error_type"),
-            response.get("traceback"),
-        )
+        raise_for_error_envelope(response)
 
     return response.get("result")
 
@@ -428,7 +484,9 @@ def _post(
     if resolved_token:
         headers["Authorization"] = f"Bearer {resolved_token}"
 
-    http_timeout = float(timeout) + 5.0 if timeout is not None else None
+    start_to = req_payload.get("start_timeout")
+    extra_pad = (float(start_to) if start_to is not None else 0.0) + 5.0
+    http_timeout = float(timeout) + extra_pad if timeout is not None else None
     try:
         resp_ctx = _open_rpc_request(base_url, path, body, headers, http_timeout)
     except (urllib.error.URLError, OSError) as exc:
@@ -497,6 +555,46 @@ def _post(
         if raw_response:
             return response
         return _handle_response_envelope(response)
+
+
+class HttpTransport:
+    """Synchronous HTTP/NDJSON transport targeting a workstation or tunnel `revit-rpc` endpoint."""
+
+    def __init__(self, host=None, port=None, url=None, token=None, target_instance=None):
+        self.host = host
+        self.port = port
+        self.url = url
+        self.token = token
+        self.target_instance = target_instance
+
+    @property
+    def state_key(self):
+        base_url, _ = _resolve_endpoint(
+            host=self.host,
+            port=self.port,
+            url=self.url,
+            token=self.token,
+            target_instance=self.target_instance,
+        )
+        return base_url
+
+    def info(self):
+        return get_server_info(host=self.host, port=self.port, url=self.url, token=self.token)
+
+    def request(self, op, payload, *, timeout=None, stream=True, raw_response=False):
+        path = f"/{str(op).lstrip('/')}"
+        return _post(
+            path,
+            payload,
+            host=self.host,
+            port=self.port,
+            url=self.url,
+            token=self.token,
+            timeout=timeout,
+            stream=stream,
+            raw_response=raw_response,
+            target_instance=self.target_instance,
+        )
 
 
 def get_server_info(host=None, port=None, url=None, token=None):
@@ -574,30 +672,65 @@ def _save_remote_state(project_root, base_url, state):
         pass
 
 
-def stage_remote_target(
+def _build_wheelhouse_zip_and_sha(
+    norm_deps,
+    server_py_ver,
+    server_platform,
+    *,
+    force=False,
+    skip_unavailable=False,
+    lockfile_path=None,
+):
+    if skip_unavailable and norm_deps:
+        print(
+            f"Staging {len(norm_deps)} .venv package(s) for remote Revit Python {server_py_ver} ({server_platform})...",
+            file=sys.stderr,
+            flush=True,
+        )
+    extra_zip_kw = {}
+    if skip_unavailable:
+        extra_zip_kw["skip_unavailable"] = True
+    if lockfile_path is not None:
+        extra_zip_kw["lockfile_path"] = lockfile_path
+    dep_hash, zip_bytes, _ = ensure_cached_wheelhouse_zip(
+        norm_deps,
+        server_py_ver=server_py_ver,
+        server_platform=server_platform,
+        force=force,
+        **extra_zip_kw,
+    )
+    if zip_bytes is None:
+        return None, None, None
+    return dep_hash, zip_bytes, compute_bytes_sha256(zip_bytes)
+
+
+def build_initial_stage_request(
     project_root,
+    state_key,
+    *,
     dependencies=None,
     extra_files_map=None,
     server_runtime_info=None,
     force=False,
-    host=None,
-    port=None,
-    url=None,
-    token=None,
     skip_unavailable=False,
+    lockfile=None,
+    signature=None,
 ):
     """
-    Stage project source files, third-party wheelhouse dependencies, and extra input files
-    onto a remote Revit server via `POST /stage` using single-roundtrip SHA-256 delta sync.
+    Prepare initial delta `/stage` request payload and mutable context dict shared by
+    both HTTP (`stage_remote_target`) and WebSocket Hub (`ConnectedRevitSession.stage`).
     """
-    base_url, _ = _resolve_endpoint(host=host, port=port, url=url, token=token)
-    prev_state = {} if force else _load_remote_state(project_root, base_url)
+    prev_state = {} if force else _load_remote_state(project_root, state_key)
     prev_manifest = prev_state.get("manifest") or {}
 
     project_id = None
     manifest = {}
     files_b64 = {}
-    abs_root = os.path.abspath(project_root) if (project_root and os.path.isdir(project_root)) else None
+    abs_root = (
+        os.path.abspath(project_root)
+        if (project_root and os.path.isdir(project_root))
+        else None
+    )
 
     if abs_root:
         project_id = (
@@ -615,28 +748,46 @@ def stage_remote_target(
                 with open(full_path, "rb") as fh:
                     files_b64[rel_path] = base64.b64encode(fh.read()).decode("ascii")
 
+    lockfile_path = lockfile or (discover_project_lockfile(abs_root) if abs_root else None)
+    if lockfile_path and not os.path.isfile(lockfile_path):
+        lockfile_path = None
+
+    sig_doc = read_project_signature_file(abs_root) if abs_root else None
+    eff_signature = (
+        signature
+        if signature is not None
+        else (sig_doc.get("signature") if isinstance(sig_doc, dict) else None)
+    )
+
     norm_deps = normalize_dependency_list(dependencies)
     dep_hash = None
     deps_zip_b64 = None
-    if norm_deps:
-        server_py_ver, server_platform = server_runtime_info or ("3.11", "win_amd64")
-        dep_hash = compute_deps_hash(norm_deps, server_py_ver, server_platform)
-        if force:
-            if skip_unavailable:
-                print(
-                    f"Staging {len(norm_deps)} .venv package(s) for remote Revit Python {server_py_ver} ({server_platform})...",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            extra_zip_kw = {"skip_unavailable": True} if skip_unavailable else {}
-            _, zip_bytes, _ = ensure_cached_wheelhouse_zip(
+    deps_zip_sha256 = None
+    server_py_ver, server_platform = server_runtime_info or ("3.11", "win_amd64")
+
+    if norm_deps or lockfile_path:
+        extra_hash_kw = {"lockfile_path": lockfile_path} if lockfile_path else {}
+        dep_hash = compute_deps_hash(
+            norm_deps,
+            server_py_ver,
+            server_platform,
+            **extra_hash_kw,
+        )
+        if isinstance(sig_doc, dict) and sig_doc.get("deps_zip_sha256"):
+            deps_zip_sha256 = str(sig_doc["deps_zip_sha256"]).strip().lower()
+
+        if force or (eff_signature and not deps_zip_sha256):
+            _, zip_bytes, built_sha = _build_wheelhouse_zip_and_sha(
                 norm_deps,
-                server_py_ver=server_py_ver,
-                server_platform=server_platform,
-                force=True,
-                **extra_zip_kw,
+                server_py_ver,
+                server_platform,
+                force=bool(force),
+                skip_unavailable=skip_unavailable,
+                lockfile_path=lockfile_path,
             )
-            deps_zip_b64 = base64.b64encode(zip_bytes).decode("ascii")
+            deps_zip_sha256 = built_sha
+            if force and zip_bytes is not None:
+                deps_zip_b64 = base64.b64encode(zip_bytes).decode("ascii")
 
     extra_payload = {}
     prev_extra = prev_state.get("extra_files") or {}
@@ -656,6 +807,147 @@ def stage_remote_target(
         "deps_zip_b64": deps_zip_b64,
         "extra_files": extra_payload,
     }
+    if deps_zip_sha256 is not None:
+        stage_req["deps_zip_sha256"] = deps_zip_sha256
+    if eff_signature is not None:
+        stage_req["signature"] = eff_signature
+
+    ctx = {
+        "project_root": project_root,
+        "abs_root": abs_root,
+        "state_key": state_key,
+        "project_id": project_id,
+        "manifest": manifest,
+        "norm_deps": norm_deps,
+        "lockfile_path": lockfile_path,
+        "dep_hash": dep_hash,
+        "deps_zip_sha256": deps_zip_sha256,
+        "signature": eff_signature,
+        "extra_files_map": extra_files_map or {},
+        "extra_payload": extra_payload,
+        "server_py_ver": server_py_ver,
+        "server_platform": server_platform,
+        "force": force,
+        "skip_unavailable": skip_unavailable,
+    }
+    return stage_req, ctx
+
+
+def build_retry_stage_request(resp, ctx):
+    """Build the cache-miss retry `/stage` request payload with full path-containment validation."""
+    manifest = ctx["manifest"]
+    abs_root = ctx["abs_root"]
+    retry_files_b64 = {}
+    for rel_path in resp.get("missing_files") or []:
+        if rel_path not in manifest or abs_root is None:
+            raise RuntimeError(
+                f"Remote server requested file outside manifest: {rel_path!r}"
+            )
+        full_path = os.path.join(abs_root, rel_path.replace("/", os.sep))
+        if not is_within_project_root(abs_root, full_path):
+            raise RuntimeError(
+                f"Refusing to stage file resolving outside project root on retry: {rel_path!r}"
+            )
+        with open(full_path, "rb") as fh:
+            retry_files_b64[rel_path] = base64.b64encode(fh.read()).decode("ascii")
+
+    retry_deps_b64 = None
+    deps_zip_sha256 = ctx["deps_zip_sha256"]
+    if resp.get("need_deps") and (ctx["norm_deps"] or ctx["lockfile_path"]):
+        _, zip_bytes, built_sha = _build_wheelhouse_zip_and_sha(
+            ctx["norm_deps"],
+            ctx["server_py_ver"],
+            ctx["server_platform"],
+            force=bool(ctx["force"]),
+            skip_unavailable=ctx["skip_unavailable"],
+            lockfile_path=ctx["lockfile_path"],
+        )
+        if zip_bytes is not None:
+            retry_deps_b64 = base64.b64encode(zip_bytes).decode("ascii")
+            deps_zip_sha256 = built_sha
+            ctx["deps_zip_sha256"] = built_sha
+
+    extra_payload = ctx["extra_payload"]
+    retry_extra = {}
+    missing_extra_list = resp.get("missing_extra_files") or []
+    for logical_name in missing_extra_list:
+        if logical_name not in extra_payload:
+            raise RuntimeError(
+                f"Remote server requested unknown extra file: {logical_name!r}"
+            )
+    missing_extra_set = set(missing_extra_list)
+    for logical_name, abs_path in ctx["extra_files_map"].items():
+        entry = dict(extra_payload[logical_name])
+        if logical_name in missing_extra_set and "b64" not in entry:
+            with open(abs_path, "rb") as fh:
+                entry["b64"] = base64.b64encode(fh.read()).decode("ascii")
+        retry_extra[logical_name] = entry
+
+    retry_req = {
+        "project_id": ctx["project_id"],
+        "manifest": manifest,
+        "files_b64": retry_files_b64,
+        "dep_hash": ctx["dep_hash"],
+        "deps_zip_b64": retry_deps_b64,
+        "extra_files": retry_extra,
+    }
+    if deps_zip_sha256 is not None:
+        retry_req["deps_zip_sha256"] = deps_zip_sha256
+    if ctx["signature"] is not None:
+        retry_req["signature"] = ctx["signature"]
+    return retry_req
+
+
+def finalize_stage_response(resp, ctx):
+    """Validate final `/stage` response, persist local `remote_state.json`, and return staged paths."""
+    if isinstance(resp, dict) and resp.get("status") == "error":
+        raise_for_error_envelope(resp)
+    if not isinstance(resp, dict) or resp.get("status") != "ok":
+        raise RuntimeError(f"Remote staging failed: {resp}")
+
+    _save_remote_state(
+        ctx["project_root"],
+        ctx["state_key"],
+        {
+            "manifest": ctx["manifest"],
+            "dep_hash": ctx["dep_hash"],
+            "deps_zip_sha256": ctx["deps_zip_sha256"],
+            "extra_files": {k: v["sha256"] for k, v in ctx["extra_payload"].items()},
+        },
+    )
+    return resp.get("project_dir"), resp.get("site_packages"), resp.get("files_map") or {}
+
+
+def stage_remote_target(
+    project_root,
+    dependencies=None,
+    extra_files_map=None,
+    server_runtime_info=None,
+    force=False,
+    host=None,
+    port=None,
+    url=None,
+    token=None,
+    skip_unavailable=False,
+    lockfile=None,
+    signature=None,
+):
+    """
+    Stage project source files, third-party wheelhouse dependencies, and extra input files
+    onto a remote Revit server via `POST /stage` using single-roundtrip SHA-256 delta sync.
+    """
+    base_url, _ = _resolve_endpoint(host=host, port=port, url=url, token=token)
+    stage_req, ctx = build_initial_stage_request(
+        project_root,
+        base_url,
+        dependencies=dependencies,
+        extra_files_map=extra_files_map,
+        server_runtime_info=server_runtime_info,
+        force=force,
+        skip_unavailable=skip_unavailable,
+        lockfile=lockfile,
+        signature=signature,
+    )
     resp = _post(
         "/stage",
         stage_req,
@@ -667,65 +959,11 @@ def stage_remote_target(
         raw_response=True,
     )
 
-    if resp.get("status") == "cache_miss":
-        retry_files_b64 = {}
-        for rel_path in resp.get("missing_files") or []:
-            if rel_path not in manifest or abs_root is None:
-                raise RuntimeError(
-                    f"Remote server requested file outside manifest: {rel_path!r}"
-                )
-            full_path = os.path.join(abs_root, rel_path.replace("/", os.sep))
-            if not is_within_project_root(abs_root, full_path):
-                raise RuntimeError(
-                    f"Refusing to stage file resolving outside project root on retry: {rel_path!r}"
-                )
-            with open(full_path, "rb") as fh:
-                retry_files_b64[rel_path] = base64.b64encode(fh.read()).decode("ascii")
-
-        retry_deps_b64 = None
-        if resp.get("need_deps") and norm_deps:
-            server_py_ver, server_platform = server_runtime_info or ("3.11", "win_amd64")
-            if skip_unavailable:
-                print(
-                    f"Staging {len(norm_deps)} .venv package(s) for remote Revit Python {server_py_ver} ({server_platform})...",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            extra_zip_kw = {"skip_unavailable": True} if skip_unavailable else {}
-            _, zip_bytes, _ = ensure_cached_wheelhouse_zip(
-                norm_deps,
-                server_py_ver=server_py_ver,
-                server_platform=server_platform,
-                force=force,
-                **extra_zip_kw,
-            )
-            retry_deps_b64 = base64.b64encode(zip_bytes).decode("ascii")
-
-        retry_extra = {}
-        missing_extra_list = resp.get("missing_extra_files") or []
-        for logical_name in missing_extra_list:
-            if logical_name not in extra_payload:
-                raise RuntimeError(
-                    f"Remote server requested unknown extra file: {logical_name!r}"
-                )
-        missing_extra_set = set(missing_extra_list)
-        for logical_name, abs_path in (extra_files_map or {}).items():
-            entry = dict(extra_payload[logical_name])
-            if logical_name in missing_extra_set and "b64" not in entry:
-                with open(abs_path, "rb") as fh:
-                    entry["b64"] = base64.b64encode(fh.read()).decode("ascii")
-            retry_extra[logical_name] = entry
-
+    if isinstance(resp, dict) and resp.get("status") == "cache_miss":
+        retry_req = build_retry_stage_request(resp, ctx)
         resp = _post(
             "/stage",
-            {
-                "project_id": project_id,
-                "manifest": manifest,
-                "files_b64": retry_files_b64,
-                "dep_hash": dep_hash,
-                "deps_zip_b64": retry_deps_b64,
-                "extra_files": retry_extra,
-            },
+            retry_req,
             host=host,
             port=port,
             url=url,
@@ -734,19 +972,7 @@ def stage_remote_target(
             raw_response=True,
         )
 
-    if resp.get("status") != "ok":
-        raise RuntimeError(f"Remote staging failed: {resp}")
-
-    _save_remote_state(
-        project_root,
-        base_url,
-        {
-            "manifest": manifest,
-            "dep_hash": dep_hash,
-            "extra_files": {k: v["sha256"] for k, v in extra_payload.items()},
-        },
-    )
-    return resp.get("project_dir"), resp.get("site_packages"), resp.get("files_map") or {}
+    return finalize_stage_response(resp, ctx)
 
 
 def _remap_path_to_remote(local_path, local_root, remote_root):
@@ -796,6 +1022,11 @@ def exec_code(
     timeout=None,
     target_instance=None,
     remote=None,
+    *,
+    mode=None,
+    label=None,
+    start_timeout=None,
+    raw_response=False,
 ):
     """Run raw Python source inside Revit via `POST /exec`.
 
@@ -828,6 +1059,13 @@ def exec_code(
         target_instance = None
 
     payload = {"code": code}
+    if mode is not None:
+        payload["mode"] = mode
+    if label is not None:
+        payload["label"] = label
+    if start_timeout is not None:
+        payload["start_timeout"] = start_timeout
+
     if not _is_remote_endpoint(host=host, port=port, url=url, remote=remote):
         local_ver, _ = get_local_runtime_info()
         server_ver, server_platform = get_server_runtime_info(
@@ -853,6 +1091,7 @@ def exec_code(
         url=url,
         token=token,
         timeout=timeout,
+        raw_response=raw_response,
         target_instance=target_instance,
     )
 
@@ -873,9 +1112,16 @@ def run(
     github_token=None,
     target_instance=None,
     dependencies=None,
+    *,
+    mode=None,
+    label=None,
+    start_timeout=None,
+    signature=None,
+    lockfile=None,
+    raw_response=False,
 ):
     """
-    Resolve and execute a `.py` script, package directory (`__main__.py`), GitHub repository URL,
+    Resolve and execute a `.py` script, package directory (`__main__.py`), GitHub/Forgejo repository URL,
     or installed CLI module (`is_module=True`, e.g. `pytest`) inside Revit in a single `/call` request.
     """
     __tracebackhide__ = True
@@ -932,11 +1178,14 @@ def run(
                 extra_deps.append(mod_spec)
 
     declared_deps = normalize_dependency_list(list(resolved.dependencies) + extra_deps)
+    eff_lockfile = lockfile or (
+        discover_project_lockfile(resolved.project_root) if resolved.project_root else None
+    )
 
     if is_remote:
         skip_unavailable = False
         if install_deps:
-            if declared_deps:
+            if declared_deps or eff_lockfile:
                 all_deps = declared_deps
             else:
                 all_deps = discover_venv_pypi_packages()
@@ -947,6 +1196,11 @@ def run(
         stage_root = resolved.project_root or (
             os.path.dirname(resolved.entry_file) if resolved.entry_file else None
         )
+        extra_stage_kw = {}
+        if lockfile is not None:
+            extra_stage_kw["lockfile"] = lockfile
+        if signature is not None:
+            extra_stage_kw["signature"] = signature
         remote_proj_dir, remote_site_pkgs, remote_files_map = stage_remote_target(
             stage_root,
             dependencies=all_deps if install_deps else None,
@@ -958,6 +1212,7 @@ def run(
             url=url,
             token=token,
             skip_unavailable=skip_unavailable,
+            **extra_stage_kw,
         )
 
         paths = []
@@ -972,27 +1227,36 @@ def run(
         mapped_args = _remap_cli_args_to_remote(cli_args, stage_root, remote_proj_dir)
         argv = [mapped_entry] + mapped_args if mapped_entry else None
 
+        call_payload = {
+            "file": mapped_entry,
+            "module": resolved.module_name,
+            "argv": argv,
+            "cli_args": mapped_args,
+            "cwd": remote_proj_dir,
+            "paths": paths,
+            "files": remote_files_map,
+        }
+        if mode is not None:
+            call_payload["mode"] = mode
+        if label is not None:
+            call_payload["label"] = label
+        if start_timeout is not None:
+            call_payload["start_timeout"] = start_timeout
+
         return _post(
             "/call",
-            {
-                "file": mapped_entry,
-                "module": resolved.module_name,
-                "argv": argv,
-                "cli_args": mapped_args,
-                "cwd": remote_proj_dir,
-                "paths": paths,
-                "files": remote_files_map,
-            },
+            call_payload,
             host=host,
             port=port,
             url=url,
             token=token,
             timeout=timeout,
+            raw_response=raw_response,
         )
 
     paths = []
     if install_deps:
-        if declared_deps and resolved.project_root:
+        if (declared_deps or eff_lockfile) and resolved.project_root:
             site_packages = ensure_dependencies(
                 resolved.project_root,
                 host=host,
@@ -1024,22 +1288,31 @@ def run(
                 paths.append(p)
 
     argv = [resolved.entry_file] + list(cli_args or []) if resolved.entry_file else None
+    call_payload = {
+        "file": resolved.entry_file,
+        "module": resolved.module_name,
+        "argv": argv,
+        "cli_args": list(cli_args or []),
+        "cwd": resolved.project_root,
+        "paths": paths,
+        "files": extra_files_map,
+    }
+    if mode is not None:
+        call_payload["mode"] = mode
+    if label is not None:
+        call_payload["label"] = label
+    if start_timeout is not None:
+        call_payload["start_timeout"] = start_timeout
+
     return _post(
         "/call",
-        {
-            "file": resolved.entry_file,
-            "module": resolved.module_name,
-            "argv": argv,
-            "cli_args": list(cli_args or []),
-            "cwd": resolved.project_root,
-            "paths": paths,
-            "files": extra_files_map,
-        },
+        call_payload,
         host=host,
         port=port,
         url=url,
         token=token,
         timeout=timeout,
+        raw_response=raw_response,
     )
 
 
