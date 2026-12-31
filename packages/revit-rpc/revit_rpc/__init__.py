@@ -17,15 +17,24 @@ except ImportError:
     IExternalEventHandler = object
     ExternalEvent = object
 
-from revit_wire import RemoteRevitError
+from revit_wire import (
+    AmbiguousSessionError,
+    PolicyViolationError,
+    RemoteRevitError,
+    RevitUIBusyError,
+    SessionNotFoundError,
+    SignatureVerificationError,
+)
 
 from .client import (
     HOST,
     PORT,
+    HttpTransport,
     configure,
     discover_instances,
     exec_code,
     get_config_path,
+    get_config_value,
     load_config,
     reset_config,
     resolve_target_instance,
@@ -34,16 +43,34 @@ from .client import (
     run_module,
     save_config,
 )
-from .server import start_background_server
+from .hub import ConnectedRevitSession, RevitHub
+from .server import (
+    cancel_job,
+    dispatch_rpc_request,
+    get_session_state_snapshot,
+    start_background_server,
+)
 
 __all__ = [
     "__version__",
     "REVIT_API_AVAILABLE",
+    "AmbiguousSessionError",
+    "ConnectedRevitSession",
+    "HttpTransport",
+    "PolicyViolationError",
     "RemoteRevitError",
+    "RevitHub",
+    "RevitUIBusyError",
+    "SessionNotFoundError",
+    "SignatureVerificationError",
+    "cancel_job",
     "configure",
     "discover_instances",
+    "dispatch_rpc_request",
     "exec_code",
     "get_config_path",
+    "get_config_value",
+    "get_session_state_snapshot",
     "load_config",
     "reset_config",
     "resolve_target_instance",

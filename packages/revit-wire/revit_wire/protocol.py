@@ -11,16 +11,65 @@ import traceback
 class RemoteRevitError(Exception):
     """Exception raised when an error occurs during remote execution in Revit (live RPC or Design Automation)."""
 
-    def __init__(self, message, error_type="Exception", remote_traceback=""):
+    def __init__(self, message, error_type="Exception", remote_traceback="", candidates=None):
         super().__init__(message)
         self.error_type = error_type or "Exception"
         self.remote_traceback = remote_traceback or ""
+        self.candidates = list(candidates) if candidates is not None else None
 
     def __str__(self):
         if self.remote_traceback:
             clean_tb = self.remote_traceback.replace("Traceback (most recent call last):\n", "")
             return f"\n{clean_tb.strip()}"
         return super().__str__()
+
+
+class RevitUIBusyError(RemoteRevitError):
+    """Raised when Revit's main UI thread does not start a queued job within `start_timeout` (e.g. open modal dialog)."""
+
+    def __init__(self, message, remote_traceback=""):
+        super().__init__(message, error_type="RevitUIBusyError", remote_traceback=remote_traceback)
+
+
+class PolicyViolationError(RemoteRevitError):
+    """Raised when an operation is blocked by workstation security policy (e.g. ad-hoc `/exec` or disallowed packages)."""
+
+    def __init__(self, message, remote_traceback=""):
+        super().__init__(message, error_type="PolicyViolationError", remote_traceback=remote_traceback)
+
+
+class SignatureVerificationError(RemoteRevitError):
+    """Raised when a staged bundle or dependency archive fails SHA-256 or ES256 signature verification."""
+
+    def __init__(self, message, remote_traceback=""):
+        super().__init__(message, error_type="SignatureVerificationError", remote_traceback=remote_traceback)
+
+
+class SessionNotFoundError(RemoteRevitError):
+    """Raised by `RevitHub` when no connected Revit session matches the requested user or filter."""
+
+    def __init__(self, message, remote_traceback=""):
+        super().__init__(message, error_type="SessionNotFoundError", remote_traceback=remote_traceback)
+
+
+class AmbiguousSessionError(RemoteRevitError):
+    """Raised by `RevitHub` when multiple distinct machines or sessions match without an explicit selector."""
+
+    def __init__(self, message, candidates=None, remote_traceback=""):
+        super().__init__(
+            message,
+            error_type="AmbiguousSessionError",
+            remote_traceback=remote_traceback,
+            candidates=candidates,
+        )
+
+
+_TYPED_ERRORS = {
+    "RevitUIBusyError": RevitUIBusyError,
+    "PolicyViolationError": PolicyViolationError,
+    "SignatureVerificationError": SignatureVerificationError,
+    "SessionNotFoundError": SessionNotFoundError,
+}
 
 
 def reject_non_json(obj):
@@ -75,8 +124,19 @@ def ensure_valid_std_streams():
         sys.stderr = io.StringIO()
 
 
-def make_success_response(result=None, stdout="", stderr="", warning=None):
-    """Build a validated canonical SPEC.md success response envelope."""
+def make_success_response(
+    result=None,
+    stdout="",
+    stderr="",
+    warning=None,
+    *,
+    committed=None,
+    rolled_back_by_safeguard=None,
+    changes=None,
+    warnings=None,
+    session=None,
+):
+    """Build a validated canonical SPEC.md success response envelope with optional transaction/session metadata."""
     validate_json_result(result)
     response = {
         "status": "success",
@@ -86,10 +146,23 @@ def make_success_response(result=None, stdout="", stderr="", warning=None):
     }
     if warning:
         response["warning"] = warning
+    if committed is not None:
+        response["committed"] = bool(committed)
+    if rolled_back_by_safeguard is not None:
+        response["rolled_back_by_safeguard"] = bool(rolled_back_by_safeguard)
+    if changes is not None:
+        validate_json_result(changes)
+        response["changes"] = changes
+    if warnings is not None:
+        validate_json_result(warnings)
+        response["warnings"] = list(warnings)
+    if session is not None:
+        validate_json_result(session)
+        response["session"] = session
     return response
 
 
-def make_error_response(error, stdout="", stderr="", traceback_text=None):
+def make_error_response(error, stdout="", stderr="", traceback_text=None, *, candidates=None):
     """Build a canonical SPEC.md error response envelope without letting traceback formatting fail."""
     if traceback_text is None:
         try:
@@ -97,22 +170,34 @@ def make_error_response(error, stdout="", stderr="", traceback_text=None):
         except Exception:
             traceback_text = ""
 
-    return {
+    err_type = getattr(error, "error_type", None) or type(error).__name__
+    err_candidates = candidates if candidates is not None else getattr(error, "candidates", None)
+
+    envelope = {
         "status": "error",
         "error": str(error),
-        "error_type": type(error).__name__,
+        "error_type": err_type,
         "traceback": traceback_text or "",
         "stdout": stdout or "",
         "stderr": stderr or "",
     }
+    if err_candidates is not None:
+        envelope["candidates"] = list(err_candidates)
+    return envelope
 
 
 def raise_for_error_envelope(envelope):
-    """Raise `RemoteRevitError` if `envelope` has `status == 'error'`."""
+    """Raise `RemoteRevitError` (or a specific typed subclass) if `envelope` has `status == 'error'`."""
     if isinstance(envelope, dict) and envelope.get("status") == "error":
-        raise RemoteRevitError(
-            envelope.get("error", "Unknown remote error"),
-            envelope.get("error_type", "Exception"),
-            envelope.get("traceback", ""),
-        )
+        msg = envelope.get("error", "Unknown remote error")
+        err_type = envelope.get("error_type", "Exception")
+        tb = envelope.get("traceback", "")
+        candidates = envelope.get("candidates")
+        if err_type == "AmbiguousSessionError":
+            raise AmbiguousSessionError(msg, candidates=candidates, remote_traceback=tb)
+        cls = _TYPED_ERRORS.get(err_type)
+        if cls is not None:
+            raise cls(msg, remote_traceback=tb)
+        raise RemoteRevitError(msg, err_type, tb, candidates=candidates)
+
 

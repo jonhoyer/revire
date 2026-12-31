@@ -61,6 +61,7 @@ _SECRET_DIRS = {
 
 _ROUTINE_SKIP_FILES = {
     ".revire_complete",
+    ".revit-rpc.sig",
     ".ds_store",
     "thumbs.db",
 }
@@ -274,22 +275,44 @@ def parse_pyproject(pyproject_path):
     return parse_pyproject_text(raw)
 
 
+LOCKFILE_NAME = "requirements.lock"
+
+
 def parse_requirements_txt(content_str):
-    """Parse dependencies from a `requirements.txt` string, skipping comments, blank lines, and pip options."""
+    """Parse dependencies from a `requirements.txt` or `requirements.lock` string, skipping comments, blank lines, `--hash`, and pip options."""
     if not content_str:
         return []
+    merged_lines = []
+    buf = ""
+    for raw in content_str.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            if buf:
+                merged_lines.append(buf.strip())
+                buf = ""
+            continue
+        if " #" in stripped:
+            stripped = stripped.split(" #", 1)[0].strip()
+        if stripped.endswith("\\"):
+            buf += stripped[:-1].rstrip() + " "
+        else:
+            buf += stripped
+            merged_lines.append(buf.strip())
+            buf = ""
+    if buf:
+        merged_lines.append(buf.strip())
+
     deps = []
-    for line in content_str.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    for line in merged_lines:
+        if not line or line.startswith("-"):
             continue
-        if " #" in line:
-            line = line.split(" #", 1)[0].strip()
-        if line.startswith("-"):
+        # Strip trailing `--hash=sha256:...` tokens from hash-locked requirement lines
+        spec_part = re.split(r"\s+--hash(?:=|\s+)", line, maxsplit=1)[0].strip()
+        if not spec_part or spec_part.startswith("-"):
             continue
-        pkg_name = re.split(r"[<>=!~;\[\s@]", line, maxsplit=1)[0].strip().lower().replace("_", "-")
+        pkg_name = re.split(r"[<>=!~;\[\s@]", spec_part, maxsplit=1)[0].strip().lower().replace("_", "-")
         if pkg_name and pkg_name not in _INTERNAL_PACKAGES:
-            deps.append(line)
+            deps.append(spec_part)
     return deps
 
 
@@ -347,8 +370,16 @@ def normalize_dependency_list(dependencies):
     return normalized
 
 
+def discover_project_lockfile(directory):
+    """Return the absolute path to `<directory>/requirements.lock` if present, else `None`."""
+    if not directory or not os.path.isdir(directory):
+        return None
+    lock_path = os.path.join(directory, LOCKFILE_NAME)
+    return os.path.abspath(lock_path) if os.path.isfile(lock_path) else None
+
+
 def discover_project_dependencies(directory):
-    """Discover dependencies from `pyproject.toml` and/or `requirements.txt` in `directory`."""
+    """Discover dependencies from `pyproject.toml`, `requirements.txt`, or `requirements.lock` in `directory`."""
     if not directory or not os.path.isdir(directory):
         return []
     deps = []
@@ -362,11 +393,17 @@ def discover_project_dependencies(directory):
         with open(req_path, "r", encoding="utf-8", errors="replace") as fh:
             deps.extend(parse_requirements_txt(fh.read()))
 
+    if not deps:
+        lock_path = discover_project_lockfile(directory)
+        if lock_path:
+            with open(lock_path, "r", encoding="utf-8", errors="replace") as fh:
+                deps.extend(parse_requirements_txt(fh.read()))
+
     return normalize_dependency_list(deps)
 
 
 def find_project_root(start_path):
-    """Walk upward from `start_path` to find the nearest directory containing `pyproject.toml`, `requirements.txt`, or `pytest.ini`."""
+    """Walk upward from `start_path` to find the nearest directory containing `pyproject.toml`, `requirements.lock`, `requirements.txt`, or `pytest.ini`."""
     current = os.path.abspath(start_path)
     if os.path.isfile(current):
         current = os.path.dirname(current)
@@ -376,7 +413,8 @@ def find_project_root(start_path):
         if os.path.isfile(os.path.join(current, "pyproject.toml")):
             return current
         if first_marker_dir is None and (
-            os.path.isfile(os.path.join(current, "requirements.txt"))
+            os.path.isfile(os.path.join(current, LOCKFILE_NAME))
+            or os.path.isfile(os.path.join(current, "requirements.txt"))
             or os.path.isfile(os.path.join(current, "pytest.ini"))
         ):
             first_marker_dir = current
@@ -702,6 +740,280 @@ def fetch_and_cache_github_repo(url, github_token=None, force=False, cache_root=
 
 
 # ---------------------------------------------------------------------------
+# Forgejo / Gitea Repository Resolution & Content-Addressed Caching
+# ---------------------------------------------------------------------------
+
+
+def get_configured_forgejo_hosts(extra_hosts=None):
+    """Return normalized lowercase `host[:port]` strings configured via `REVIT_WIRE_FORGEJO_HOSTS` and `extra_hosts`."""
+    hosts = set()
+    raw_env = os.environ.get("REVIT_WIRE_FORGEJO_HOSTS") or os.environ.get("REVIT_WIRE_GITEA_HOSTS") or ""
+    for entry in raw_env.split(","):
+        cleaned = entry.strip().lower().rstrip("/")
+        if cleaned.startswith(("https://", "http://")):
+            cleaned = (urllib.parse.urlparse(cleaned).netloc or "").lower()
+        if cleaned:
+            hosts.add(cleaned)
+    for entry in extra_hosts or ():
+        cleaned = str(entry or "").strip().lower().rstrip("/")
+        if cleaned.startswith(("https://", "http://")):
+            cleaned = (urllib.parse.urlparse(cleaned).netloc or "").lower()
+        if cleaned:
+            hosts.add(cleaned)
+    return hosts
+
+
+def is_forgejo_url(target, extra_hosts=None):
+    """
+    Return True if `target` is an HTTP(S) URL pointing to a configured Forgejo/Gitea host
+    or using Forgejo/Gitea repository path conventions (`/src/branch/`, `/src/tag/`, `/src/commit/`, `/raw/branch/`).
+    """
+    if not target or not isinstance(target, str) or "\n" in target or "\r" in target:
+        return False
+    target_str = target.strip()
+    if not target_str.startswith(("https://", "http://")) or is_github_url(target_str):
+        return False
+    parsed = urllib.parse.urlparse(target_str)
+    host = (parsed.netloc or "").lower()
+    if not host:
+        return False
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if len(parts) < 2:
+        return False
+    if host in get_configured_forgejo_hosts(extra_hosts=extra_hosts):
+        return True
+    if len(parts) >= 4 and parts[2] in ("src", "raw") and parts[3] in ("branch", "tag", "commit"):
+        return True
+    return False
+
+
+def is_git_repo_url(target, extra_forgejo_hosts=None):
+    """Return True if `target` is a GitHub or Forgejo/Gitea HTTP(S) repository URL."""
+    return is_github_url(target) or is_forgejo_url(target, extra_hosts=extra_forgejo_hosts)
+
+
+def parse_forgejo_url(url):
+    """
+    Parse a Forgejo/Gitea URL into `(base_origin, owner, repo, ref, subpath, is_blob)`:
+      - https://forgejo.example/owner/repo
+      - https://forgejo.example/owner/repo/src/branch/<ref>[/<subpath>]
+      - https://forgejo.example/owner/repo/src/tag/<ref>[/<subpath>]
+      - https://forgejo.example/owner/repo/src/commit/<sha>[/<subpath>]
+      - https://forgejo.example/owner/repo/raw/branch/<ref>/<subpath.py>
+    """
+    parsed = urllib.parse.urlparse(url.strip())
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError(f"Invalid Forgejo/Gitea repository URL: {url}")
+    base_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    parts = [urllib.parse.unquote(p) for p in parsed.path.strip("/").split("/") if p]
+    if len(parts) < 2:
+        raise ValueError(f"Invalid Forgejo/Gitea repository URL: {url}")
+
+    owner = parts[0]
+    repo = parts[1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+
+    ref = None
+    subpath = ""
+    is_blob = False
+
+    if len(parts) >= 4 and parts[2] in ("src", "raw") and parts[3] in ("branch", "tag", "commit"):
+        is_blob = parts[2] == "raw"
+        if len(parts) >= 5:
+            ref = parts[4]
+            subpath = "/".join(parts[5:])
+    elif len(parts) >= 4 and parts[2] in ("tree", "blob"):
+        is_blob = parts[2] == "blob"
+        ref = parts[3]
+        subpath = "/".join(parts[4:])
+    elif len(parts) > 2:
+        subpath = "/".join(parts[2:])
+
+    return base_origin, owner, repo, ref, subpath, is_blob
+
+
+def _resolve_forgejo_token(forgejo_token=None):
+    token = (
+        forgejo_token
+        or os.environ.get("FORGEJO_TOKEN")
+        or os.environ.get("GITEA_TOKEN")
+        or ""
+    ).strip()
+    if token:
+        return token
+    try:
+        import keyring
+
+        for svc in ("revire", "revit-rpc", "revit-da-runner"):
+            for key_name in ("FORGEJO_TOKEN", "GITEA_TOKEN"):
+                kr_token = (keyring.get_password(svc, key_name) or "").strip()
+                if kr_token:
+                    return kr_token
+    except Exception:
+        pass
+    return ""
+
+
+def _get_forgejo_headers(forgejo_token=None, accept="application/json"):
+    token = _resolve_forgejo_token(forgejo_token)
+    headers = {
+        "Accept": accept,
+        "User-Agent": "revire-revit-wire",
+    }
+    if token:
+        headers["Authorization"] = f"token {token}"
+    return headers
+
+
+def resolve_forgejo_commit_sha(base_origin, owner, repo, ref=None, forgejo_token=None):
+    """Query Forgejo/Gitea API v1 for the commit SHA of `owner/repo` at `ref` (or default branch)."""
+    origin = base_origin.rstrip("/")
+    target_ref = ref
+    if not target_ref:
+        repo_url = f"{origin}/api/v1/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}"
+        req = urllib.request.Request(repo_url, headers=_get_forgejo_headers(forgejo_token), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                meta = json.loads(resp.read().decode("utf-8", errors="replace"))
+                target_ref = meta.get("default_branch") or "main"
+        except Exception:
+            target_ref = "main"
+
+    api_url = (
+        f"{origin}/api/v1/repos/{urllib.parse.quote(owner, safe='')}/"
+        f"{urllib.parse.quote(repo, safe='')}/git/commits/{urllib.parse.quote(target_ref, safe='')}"
+    )
+    req = urllib.request.Request(api_url, headers=_get_forgejo_headers(forgejo_token), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            sha = str(data.get("sha") or "").strip()
+            if re.match(r"^[0-9a-fA-F]{7,40}$", sha):
+                return sha.lower()
+    except Exception:
+        pass
+    return None
+
+
+def fetch_forgejo_repo_zip(base_origin, owner, repo, ref=None, forgejo_token=None):
+    """Download a Forgejo/Gitea repository zip archive via `/api/v1/repos/{owner}/{repo}/archive/{ref}.zip`."""
+    origin = base_origin.rstrip("/")
+    archive_ref = urllib.parse.quote(ref or "HEAD", safe="")
+    api_url = (
+        f"{origin}/api/v1/repos/{urllib.parse.quote(owner, safe='')}/"
+        f"{urllib.parse.quote(repo, safe='')}/archive/{archive_ref}.zip"
+    )
+    req = urllib.request.Request(
+        api_url,
+        headers=_get_forgejo_headers(forgejo_token, accept="application/zip, */*"),
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise FileNotFoundError(
+                f"Forgejo/Gitea repository '{owner}/{repo}' (ref='{ref or 'HEAD'}') was not found at '{origin}' (404)."
+            ) from e
+        if e.code in (401, 403):
+            raise PermissionError(
+                f"Forgejo/Gitea authentication error ({e.code}) accessing '{owner}/{repo}' at '{origin}'. "
+                "Set FORGEJO_TOKEN if the repository is private."
+            ) from e
+        raise RuntimeError(
+            f"Failed to download repository '{owner}/{repo}' from '{origin}' ({e.code})"
+        ) from e
+
+
+def _resolve_forgejo_ref_and_sha(base_origin, owner, repo, ref, subpath, is_blob=False, forgejo_token=None):
+    commit_sha = resolve_forgejo_commit_sha(
+        base_origin, owner, repo, ref=ref, forgejo_token=forgejo_token
+    )
+    if commit_sha or not ref or not subpath:
+        return ref, subpath, commit_sha
+
+    sub_parts = [p for p in subpath.split("/") if p]
+    max_extend = len(sub_parts) - 1 if is_blob else len(sub_parts)
+    for idx in range(1, max_extend + 1):
+        cand_ref = f"{ref}/" + "/".join(sub_parts[:idx])
+        cand_sha = resolve_forgejo_commit_sha(
+            base_origin, owner, repo, ref=cand_ref, forgejo_token=forgejo_token
+        )
+        if cand_sha:
+            return cand_ref, "/".join(sub_parts[idx:]), cand_sha
+
+    return ref, subpath, None
+
+
+def fetch_and_cache_forgejo_repo(url, forgejo_token=None, force=False, cache_root=None):
+    """
+    Download and extract a Forgejo/Gitea repository into `<cache_root>/forgejo/<host>-<owner>-<repo>-<sha>/`,
+    reusing the cached extraction whenever the commit SHA matches.
+    Returns `(repo_dir, target_path, owner, repo, commit_sha)`.
+    """
+    base_origin, owner, repo, ref, subpath, is_blob = parse_forgejo_url(url)
+    ref, subpath, commit_sha = _resolve_forgejo_ref_and_sha(
+        base_origin,
+        owner,
+        repo,
+        ref,
+        subpath,
+        is_blob=is_blob,
+        forgejo_token=forgejo_token,
+    )
+
+    host_slug = re.sub(r"[^a-zA-Z0-9._-]", "_", urllib.parse.urlparse(base_origin).netloc.lower())
+    base_cache = os.path.join(get_cache_root(cache_root), "forgejo")
+    os.makedirs(base_cache, exist_ok=True)
+
+    cache_tag = commit_sha or re.sub(r"[^a-zA-Z0-9._-]", "_", ref or "default")
+    repo_cache_dir = os.path.join(base_cache, f"{host_slug}-{owner}-{repo}-{cache_tag}")
+    marker_file = os.path.join(repo_cache_dir, ".revire_complete")
+
+    if force or not commit_sha or not os.path.isfile(marker_file):
+        zip_bytes = fetch_forgejo_repo_zip(
+            base_origin, owner, repo, ref=commit_sha or ref, forgejo_token=forgejo_token
+        )
+        if not commit_sha:
+            commit_sha = hashlib.sha256(zip_bytes).hexdigest()[:16]
+            repo_cache_dir = os.path.join(base_cache, f"{host_slug}-{owner}-{repo}-{commit_sha}")
+            marker_file = os.path.join(repo_cache_dir, ".revire_complete")
+
+        if force and os.path.isdir(repo_cache_dir):
+            shutil.rmtree(repo_cache_dir, ignore_errors=True)
+
+        if not os.path.isfile(marker_file):
+            os.makedirs(repo_cache_dir, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                namelist = [n for n in zf.namelist() if n]
+                top_prefix = ""
+                if namelist and all("/" in n for n in namelist):
+                    roots = {n.split("/", 1)[0] for n in namelist}
+                    if len(roots) == 1:
+                        top_prefix = next(iter(roots)) + "/"
+                elif namelist and "/" in namelist[0]:
+                    cand_prefix = namelist[0].split("/", 1)[0] + "/"
+                    if all(n.startswith(cand_prefix) for n in namelist):
+                        top_prefix = cand_prefix
+                safe_extract_zip(zf, repo_cache_dir, strip_prefix=top_prefix)
+            with open(marker_file, "w", encoding="utf-8") as mf:
+                mf.write(commit_sha or "ok")
+
+    target_path = (
+        os.path.join(repo_cache_dir, subpath.replace("/", os.sep))
+        if subpath
+        else repo_cache_dir
+    )
+    if not os.path.exists(target_path):
+        raise FileNotFoundError(
+            f"Path '{subpath}' not found inside Forgejo/Gitea repository '{owner}/{repo}'."
+        )
+    return repo_cache_dir, target_path, owner, repo, commit_sha
+
+
+# ---------------------------------------------------------------------------
 # Unified Target Resolution
 # ---------------------------------------------------------------------------
 
@@ -727,11 +1039,20 @@ def _find_project_root_from_cli_args(cli_args):
     return find_project_root(os.getcwd()) or os.getcwd()
 
 
-def resolve_target(target, cli_args=None, is_module=False, github_token=None, force_cache=False, cache_root=None):
+def resolve_target(
+    target,
+    cli_args=None,
+    is_module=False,
+    github_token=None,
+    force_cache=False,
+    cache_root=None,
+    forgejo_token=None,
+    forgejo_hosts=None,
+):
     """
     Resolve an execution target into a `ResolvedTarget`:
       - When `is_module=True`: resolves an installed dotted module name (e.g. `pytest`)
-      - When `target` is a GitHub URL: downloads/caches the repo and resolves its entry point
+      - When `target` is a GitHub or Forgejo/Gitea URL: downloads/caches the repo and resolves its entry point
       - When `target` is a local `.py` file or directory: resolves its entry point and sys.path
     Raises `FileNotFoundError` if a path target does not exist on disk.
     """
@@ -768,6 +1089,14 @@ def resolve_target(target, cli_args=None, is_module=False, github_token=None, fo
         repo_root_override, abs_path, _, _, _ = fetch_and_cache_github_repo(
             target,
             github_token=github_token,
+            force=force_cache,
+            cache_root=cache_root,
+        )
+    elif is_forgejo_url(target, extra_hosts=forgejo_hosts):
+        is_gh = True
+        repo_root_override, abs_path, _, _, _ = fetch_and_cache_forgejo_repo(
+            target,
+            forgejo_token=forgejo_token or github_token,
             force=force_cache,
             cache_root=cache_root,
         )
@@ -1072,10 +1401,18 @@ _bootstrap_and_run()
     return bootstrapper.encode("utf-8")
 
 
-def resolve_da_script(script_input, cli_args=None, github_token=None, force_cache=False, cache_root=None):
+def resolve_da_script(
+    script_input,
+    cli_args=None,
+    github_token=None,
+    force_cache=False,
+    cache_root=None,
+    forgejo_token=None,
+    forgejo_hosts=None,
+):
     """
     Resolve a script input for Design Automation into `(script_bytes, discovered_dependencies)`:
-      1. GitHub URL (`https://github.com/owner/repo...`)
+      1. GitHub or Forgejo/Gitea URL
       2. Local package / project directory
       3. Local `.py` script file
       4. Raw inline Python code string (evaluated as an expression when possible, else statements)
@@ -1085,8 +1422,9 @@ def resolve_da_script(script_input, cli_args=None, github_token=None, force_cach
 
     s = script_input.strip()
     is_single_line = "\n" not in s and "\r" not in s
+    is_remote_repo = is_single_line and is_git_repo_url(s, extra_forgejo_hosts=forgejo_hosts)
 
-    if is_single_line and (is_github_url(s) or os.path.exists(s)):
+    if is_single_line and (is_remote_repo or os.path.exists(s)):
         resolved = resolve_target(
             s,
             cli_args=cli_args,
@@ -1094,12 +1432,14 @@ def resolve_da_script(script_input, cli_args=None, github_token=None, force_cach
             github_token=github_token,
             force_cache=force_cache,
             cache_root=cache_root,
+            forgejo_token=forgejo_token,
+            forgejo_hosts=forgejo_hosts,
         )
         # If it is a standalone single .py file with no package __init__.py and not a directory target:
         entry_dir = os.path.dirname(resolved.entry_file)
         pkg_init = os.path.join(entry_dir, "__init__.py")
         if (
-            not is_github_url(s)
+            not is_remote_repo
             and os.path.isfile(s)
             and not os.path.isfile(pkg_init)
         ):
@@ -1193,6 +1533,11 @@ def resolve_da_script(script_input, cli_args=None, github_token=None, force_cach
 # ---------------------------------------------------------------------------
 
 
+def compute_bytes_sha256(data):
+    """Compute the SHA-256 hex digest of raw `bytes`."""
+    return hashlib.sha256(data).hexdigest()
+
+
 def get_local_runtime_info():
     """Return `(py_ver, platform_tag)` for the current Python interpreter (e.g. `('3.11', 'win_amd64')`)."""
     py_ver = f"{sys.version_info[0]}.{sys.version_info[1]}"
@@ -1200,14 +1545,21 @@ def get_local_runtime_info():
     return py_ver, plat
 
 
-def compute_deps_hash(dependencies, server_py_ver="3.11", server_platform="win_amd64"):
-    """Compute a deterministic SHA-256 hash over dependencies and target runtime ABI."""
+def compute_deps_hash(
+    dependencies,
+    server_py_ver="3.11",
+    server_platform="win_amd64",
+    lockfile_path=None,
+):
+    """Compute a deterministic SHA-256 hash over dependencies, optional `requirements.lock`, and target runtime ABI."""
     norm = sorted(normalize_dependency_list(dependencies))
     payload = {
         "dependencies": norm,
         "python_version": server_py_ver,
         "platform": server_platform,
     }
+    if lockfile_path and os.path.isfile(lockfile_path):
+        payload["lockfile_sha256"] = compute_file_sha256(lockfile_path)
     raw = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -1238,11 +1590,21 @@ def _platform_to_uv_platform(platform_tag):
     return platform_tag
 
 
-def build_pip_install_cmd(dependencies, target_dir, server_py_ver, server_platform, use_uv=None):
+def build_pip_install_cmd(
+    dependencies,
+    target_dir,
+    server_py_ver,
+    server_platform,
+    use_uv=None,
+    lockfile_path=None,
+    index_url=None,
+    find_links=None,
+    no_index=None,
+):
     """
-    Build the subprocess command to install `dependencies` into `target_dir` targeting
-    `(server_py_ver, server_platform)`. Automatically prefers `uv pip install` for
-    cross-version installs when `uv` is available, or when `pip` is absent.
+    Build the subprocess command to install `dependencies` (or hash-locked `lockfile_path`)
+    into `target_dir` targeting `(server_py_ver, server_platform)`. Automatically prefers
+    `uv pip install` for cross-version installs when `uv` is available, or when `pip` is absent.
     """
     local_py_ver, local_platform = get_local_runtime_info()
     cross_target = (server_py_ver != local_py_ver) or (server_platform != local_platform)
@@ -1250,6 +1612,14 @@ def build_pip_install_cmd(dependencies, target_dir, server_py_ver, server_platfo
     if use_uv is None:
         has_uv = shutil.which("uv") is not None
         use_uv = has_uv if cross_target else (not _pip_module_available() and has_uv)
+
+    eff_index_url = index_url if index_url is not None else os.environ.get("REVIT_WIRE_INDEX_URL")
+    eff_find_links = find_links if find_links is not None else os.environ.get("REVIT_WIRE_FIND_LINKS")
+    eff_no_index = (
+        bool(no_index)
+        if no_index is not None
+        else os.environ.get("REVIT_WIRE_NO_INDEX", "").strip().lower() in ("1", "true", "yes")
+    )
 
     if use_uv:
         cmd = [
@@ -1266,36 +1636,49 @@ def build_pip_install_cmd(dependencies, target_dir, server_py_ver, server_platfo
             "--only-binary",
             ":all:",
         ]
-        cmd.extend(dependencies)
-        return cmd
-
-    pip_exe = (
-        [sys.executable, "-m", "pip"]
-        if _pip_module_available()
-        else [shutil.which("pip") or "pip"]
-    )
-    cmd = pip_exe + [
-        "install",
-        "--quiet",
-        "--disable-pip-version-check",
-        "--no-input",
-        "--target",
-        target_dir,
-        "--upgrade",
-    ]
-    if cross_target:
-        cmd.extend(
-            [
-                "--python-version",
-                server_py_ver,
-                "--platform",
-                server_platform,
-                "--implementation",
-                "cp",
-                "--only-binary=:all:",
-            ]
+    else:
+        pip_exe = (
+            [sys.executable, "-m", "pip"]
+            if _pip_module_available()
+            else [shutil.which("pip") or "pip"]
         )
-    cmd.extend(dependencies)
+        cmd = pip_exe + [
+            "install",
+            "--quiet",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--target",
+            target_dir,
+            "--upgrade",
+        ]
+        if cross_target:
+            cmd.extend(
+                [
+                    "--python-version",
+                    server_py_ver,
+                    "--platform",
+                    server_platform,
+                    "--implementation",
+                    "cp",
+                    "--only-binary=:all:",
+                ]
+            )
+
+    if eff_no_index:
+        cmd.append("--no-index")
+    elif eff_index_url:
+        cmd.extend(["--index-url", str(eff_index_url).strip()])
+
+    if eff_find_links:
+        links = [eff_find_links] if isinstance(eff_find_links, str) else list(eff_find_links)
+        for link in links:
+            if link:
+                cmd.extend(["--find-links", str(link).strip()])
+
+    if lockfile_path and os.path.isfile(lockfile_path):
+        cmd.extend(["--require-hashes", "-r", os.path.abspath(lockfile_path)])
+    else:
+        cmd.extend(dependencies)
     return cmd
 
 
@@ -1333,10 +1716,15 @@ def run_wheelhouse_install(
     server_py_ver="3.11",
     server_platform="win_amd64",
     skip_unavailable=False,
+    lockfile_path=None,
+    index_url=None,
+    find_links=None,
+    no_index=None,
 ):
     """Run `pip install --target` (or `uv pip install --target`) into `target_dir`."""
+    has_lock = bool(lockfile_path and os.path.isfile(lockfile_path))
     remaining = normalize_dependency_list(dependencies)
-    if not remaining:
+    if not remaining and not has_lock:
         return
     os.makedirs(target_dir, exist_ok=True)
 
@@ -1347,13 +1735,22 @@ def run_wheelhouse_install(
             clean_env.pop(k, None)
         run_kwargs["env"] = clean_env
 
-    while remaining:
-        cmd = build_pip_install_cmd(remaining, target_dir, server_py_ver, server_platform)
+    while True:
+        cmd = build_pip_install_cmd(
+            remaining,
+            target_dir,
+            server_py_ver,
+            server_platform,
+            lockfile_path=lockfile_path if has_lock else None,
+            index_url=index_url,
+            find_links=find_links,
+            no_index=no_index,
+        )
         proc = subprocess.run(cmd, **run_kwargs)
         if proc.returncode == 0:
             return
         detail = (proc.stderr or proc.stdout or "").strip()
-        if skip_unavailable:
+        if skip_unavailable and not has_lock:
             bad_specs = _extract_unavailable_packages(detail, remaining)
             if bad_specs:
                 for bad in bad_specs:
@@ -1363,9 +1760,12 @@ def run_wheelhouse_install(
                         file=sys.stderr,
                     )
                 remaining = [d for d in remaining if d not in bad_specs]
+                if not remaining:
+                    return
                 continue
+        target_desc = lockfile_path if has_lock else remaining
         raise RuntimeError(
-            f"Failed to stage dependencies {remaining} for Python {server_py_ver} ({server_platform}):\n{detail}"
+            f"Failed to stage dependencies {target_desc} for Python {server_py_ver} ({server_platform}):\n{detail}"
         )
 
 
@@ -1375,20 +1775,27 @@ def stage_dependencies_dir(
     server_py_ver,
     server_platform,
     force=False,
+    lockfile_path=None,
+    index_url=None,
+    find_links=None,
+    no_index=None,
 ):
     """
-    Stage `dependencies` into `<project_root>/.revit-rpc/site-packages`, skipping `pip`
-    when `<project_root>/.revit-rpc/lock.json` matches the computed `dep_hash`.
+    Stage `dependencies` (or `requirements.lock`) into `<project_root>/.revit-rpc/site-packages`,
+    skipping `pip` when `<project_root>/.revit-rpc/lock.json` matches the computed `dep_hash`.
     """
+    eff_lock = lockfile_path or discover_project_lockfile(project_root)
     norm_deps = normalize_dependency_list(dependencies)
-    if not norm_deps:
+    if not norm_deps and not eff_lock:
         return None
 
     cache_dir = os.path.join(project_root, ".revit-rpc")
     site_packages_dir = os.path.join(cache_dir, "site-packages")
     lock_file = os.path.join(cache_dir, "lock.json")
 
-    expected_hash = compute_deps_hash(norm_deps, server_py_ver, server_platform)
+    expected_hash = compute_deps_hash(
+        norm_deps, server_py_ver, server_platform, lockfile_path=eff_lock
+    )
 
     if not force and os.path.isdir(site_packages_dir) and os.path.isfile(lock_file):
         try:
@@ -1400,7 +1807,23 @@ def stage_dependencies_dir(
             pass
 
     os.makedirs(site_packages_dir, exist_ok=True)
-    run_wheelhouse_install(norm_deps, site_packages_dir, server_py_ver, server_platform)
+    extra_install_kw = {}
+    if eff_lock:
+        extra_install_kw["lockfile_path"] = eff_lock
+    if index_url is not None:
+        extra_install_kw["index_url"] = index_url
+    if find_links is not None:
+        extra_install_kw["find_links"] = find_links
+    if no_index is not None:
+        extra_install_kw["no_index"] = no_index
+
+    run_wheelhouse_install(
+        norm_deps,
+        site_packages_dir,
+        server_py_ver,
+        server_platform,
+        **extra_install_kw,
+    )
 
     lock_payload = {
         "hash": expected_hash,
@@ -1408,6 +1831,8 @@ def stage_dependencies_dir(
         "python_version": server_py_ver,
         "platform": server_platform,
     }
+    if eff_lock:
+        lock_payload["lockfile_sha256"] = compute_file_sha256(eff_lock)
     try:
         with open(lock_file, "w", encoding="utf-8") as fh:
             json.dump(lock_payload, fh, indent=2)
@@ -1424,17 +1849,27 @@ def ensure_cached_wheelhouse_zip(
     force=False,
     cache_root=None,
     skip_unavailable=False,
+    lockfile_path=None,
+    index_url=None,
+    find_links=None,
+    no_index=None,
 ):
     """
     Build (or load from `<cache_root>/deps/dependencies-<dep_hash>.zip`) a zipped
     wheelhouse targeting `(server_py_ver, server_platform)`.
     Returns `(dep_hash, zip_bytes, zip_path)`.
     """
+    has_lock = bool(lockfile_path and os.path.isfile(lockfile_path))
     norm_deps = normalize_dependency_list(dependencies)
-    if not norm_deps:
+    if not norm_deps and not has_lock:
         return None, None, None
 
-    dep_hash = compute_deps_hash(norm_deps, server_py_ver, server_platform)
+    dep_hash = compute_deps_hash(
+        norm_deps,
+        server_py_ver,
+        server_platform,
+        lockfile_path=lockfile_path if has_lock else None,
+    )
     deps_cache_dir = os.path.join(get_cache_root(cache_root), "deps")
     os.makedirs(deps_cache_dir, exist_ok=True)
     zip_path = os.path.join(deps_cache_dir, f"dependencies-{dep_hash}.zip")
@@ -1447,22 +1882,31 @@ def ensure_cached_wheelhouse_zip(
     try:
         wheelhouse_dir = os.path.join(tmp_dir, "wheelhouse")
         os.makedirs(wheelhouse_dir, exist_ok=True)
+        extra_install_kw = {}
         if skip_unavailable:
-            run_wheelhouse_install(
-                norm_deps,
-                wheelhouse_dir,
-                server_py_ver,
-                server_platform,
-                skip_unavailable=True,
-            )
-        else:
-            run_wheelhouse_install(norm_deps, wheelhouse_dir, server_py_ver, server_platform)
+            extra_install_kw["skip_unavailable"] = True
+        if has_lock:
+            extra_install_kw["lockfile_path"] = lockfile_path
+        if index_url is not None:
+            extra_install_kw["index_url"] = index_url
+        if find_links is not None:
+            extra_install_kw["find_links"] = find_links
+        if no_index is not None:
+            extra_install_kw["no_index"] = no_index
+
+        run_wheelhouse_install(
+            norm_deps,
+            wheelhouse_dir,
+            server_py_ver,
+            server_platform,
+            **extra_install_kw,
+        )
 
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(wheelhouse_dir):
                 dirs[:] = [d for d in dirs if d != "__pycache__"]
-                for fname in files:
+                for fname in sorted(files):
                     if fname.endswith((".pyc", ".pyo")):
                         continue
                     full_path = os.path.join(root, fname)
@@ -1478,6 +1922,39 @@ def ensure_cached_wheelhouse_zip(
         return dep_hash, zip_bytes, zip_path
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def ensure_cached_wheelhouse_bundle(
+    dependencies,
+    server_py_ver="3.11",
+    server_platform="win_amd64",
+    force=False,
+    cache_root=None,
+    skip_unavailable=False,
+    lockfile_path=None,
+    index_url=None,
+    find_links=None,
+    no_index=None,
+):
+    """
+    Build or load a cached wheelhouse zip and return `(dep_hash, zip_bytes, zip_path, deps_zip_sha256)`.
+    Returns `(None, None, None, None)` when there are no dependencies or lockfile.
+    """
+    dep_hash, zip_bytes, zip_path = ensure_cached_wheelhouse_zip(
+        dependencies,
+        server_py_ver=server_py_ver,
+        server_platform=server_platform,
+        force=force,
+        cache_root=cache_root,
+        skip_unavailable=skip_unavailable,
+        lockfile_path=lockfile_path,
+        index_url=index_url,
+        find_links=find_links,
+        no_index=no_index,
+    )
+    if zip_bytes is None:
+        return None, None, None, None
+    return dep_hash, zip_bytes, zip_path, compute_bytes_sha256(zip_bytes)
 
 
 def find_client_distribution_spec(module_name):

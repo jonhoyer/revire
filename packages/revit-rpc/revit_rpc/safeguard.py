@@ -33,14 +33,54 @@ except ImportError:
         Proceed = "Proceed"
 
 
+from revit_wire.protocol import PolicyViolationError
+
+
 _in_rpc_call = False
 _checker_fn = None
+_checker_locked = False
+_active_call_mode = None
+_captured_warnings = []
+
+VALID_EXECUTION_MODES = ("read", "write", "dry_run")
 
 
-def set_checker(checker_fn):
+def normalize_execution_mode(mode):
+    """Normalize an optional execution mode (`'read'`, `'write'`, `'dry_run'` / `'dry-run'`)."""
+    if mode is None:
+        return None
+    norm = str(mode).strip().lower().replace("-", "_")
+    if norm not in VALID_EXECUTION_MODES:
+        raise ValueError(
+            f"Invalid execution mode {mode!r}; expected one of: 'read', 'write', 'dry_run'."
+        )
+    return norm
+
+
+def lock_checker(locked=True):
+    """Lock or unlock `set_checker` (used by enterprise security policy to prevent script tampering)."""
+    global _checker_locked
+    _checker_locked = bool(locked)
+
+
+def set_checker(checker_fn, *, lock=False):
     """Set the host callback (or static bool) used to check if the safeguard is enabled."""
-    global _checker_fn
+    global _checker_fn, _checker_locked
+    if _checker_locked:
+        raise PolicyViolationError("Safeguard checker is locked by workstation security policy.")
     _checker_fn = checker_fn
+    if lock:
+        _checker_locked = True
+
+
+def _reset_for_tests():
+    """Reset safeguard state and policy lock in unit tests."""
+    global _checker_fn, _checker_locked, _in_rpc_call, _active_call_mode
+    _checker_locked = False
+    _checker_fn = None
+    _in_rpc_call = False
+    _active_call_mode = None
+    _captured_warnings.clear()
 
 
 def is_enabled():
@@ -73,29 +113,56 @@ def _record_cleanup_diagnostic(msg, primary_exc, pending_error):
     return RuntimeError(msg)
 
 
-def run_guarded(doc, app, fn):
+def _extract_element_id_int(el_id):
+    val = getattr(el_id, "Value", None)
+    if val is None:
+        val = getattr(el_id, "IntegerValue", None)
+    try:
+        return int(val)
+    except Exception:
+        return str(el_id)
+
+
+def run_guarded(doc, app, fn, mode=None, label=None, return_meta=False):
     """
     Run `fn()` inside an outer `TransactionGroup`:
       - Verifies `tg.Start()` returns `TransactionStatus.Started`.
+      - Forces rollback when `mode` is `'read'` or `'dry_run'`.
       - Assimilates (`TransactionStatus.Committed`) only when `fn()` returns normally,
-        `doc.IsModifiable` is False, and the safeguard is disarmed (`armed == False`).
+        `doc.IsModifiable` is False, `mode` is not `'read'`/`'dry_run'`, and the safeguard
+        is disarmed (`armed == False`).
       - Treats an unclosed inner `Transaction` (`doc.IsModifiable == True`) as an error,
         attempting `tg.RollBack()` and reporting explicitly whether rollback was confirmed.
-      - Rolls back (`TransactionStatus.RolledBack`) whenever the safeguard is armed or `fn()` raised.
+      - Rolls back (`TransactionStatus.RolledBack`) whenever `must_rollback` is True or `fn()` raised.
       - Disposes `tg` on every path, preserving any original script exception while recording
         cleanup failures alongside it (or raising cleanup error when it is the sole failure).
     """
-    global _in_rpc_call
+    global _in_rpc_call, _active_call_mode
+
+    norm_mode = normalize_execution_mode(mode)
 
     if doc is None:
-        return fn(), None
+        res = fn()
+        if return_meta:
+            return {
+                "result": res,
+                "warning": None,
+                "committed": False,
+                "rolled_back_by_safeguard": False,
+                "warnings": [],
+            }
+        return res, None
 
     armed = is_enabled()
-    tg = TransactionGroup(doc, "revit-rpc call")
+    must_rollback = True if norm_mode in ("read", "dry_run") else armed
+    tg_name = f"revit-rpc: {label}" if label else "revit-rpc call"
+    tg = TransactionGroup(doc, tg_name)
     warning = None
     succeeded = False
+    committed = False
     primary_exc = None
     cleanup_error = None
+    _captured_warnings.clear()
 
     try:
         try:
@@ -111,6 +178,7 @@ def run_guarded(doc, app, fn):
             )
 
         _in_rpc_call = True
+        _active_call_mode = norm_mode
         try:
             result = fn()
             succeeded = True
@@ -119,6 +187,7 @@ def run_guarded(doc, app, fn):
             raise
         finally:
             _in_rpc_call = False
+            _active_call_mode = None
             try:
                 left_open = bool(getattr(doc, "IsModifiable", False))
             except Exception as mod_exc:
@@ -147,10 +216,12 @@ def run_guarded(doc, app, fn):
                 )
                 cleanup_error = _record_cleanup_diagnostic(open_msg, primary_exc, cleanup_error)
 
-            elif succeeded and not armed and cleanup_error is None:
+            elif succeeded and not must_rollback and cleanup_error is None:
                 try:
                     assim_status = tg.Assimilate()
-                    if not _status_matches(assim_status, "Committed"):
+                    if _status_matches(assim_status, "Committed"):
+                        committed = True
+                    else:
                         cleanup_error = _record_cleanup_diagnostic(
                             f"TransactionGroup.Assimilate() returned unexpected status: {assim_status}.",
                             primary_exc,
@@ -184,6 +255,8 @@ def run_guarded(doc, app, fn):
                         cleanup_error,
                     )
     finally:
+        captured = list(_captured_warnings)
+        _captured_warnings.clear()
         try:
             tg.Dispose()
         except Exception as disp_exc:
@@ -196,16 +269,51 @@ def run_guarded(doc, app, fn):
     if cleanup_error is not None and primary_exc is None:
         raise cleanup_error
 
+    if return_meta:
+        rolled_back_by_safeguard = bool(
+            succeeded and armed and norm_mode not in ("read", "dry_run")
+        )
+        return {
+            "result": result,
+            "warning": warning,
+            "committed": committed,
+            "rolled_back_by_safeguard": rolled_back_by_safeguard,
+            "warnings": captured,
+        }
+
     return result, warning
 
 
 def _on_failures_processing(sender, args):
-    """Auto-dismiss warnings during an RPC call so a modal dialog never blocks it."""
+    """Auto-dismiss (and capture in write/dry_run modes) warnings during an RPC call so modal dialogs never block."""
     if not _in_rpc_call:
         return
     try:
         accessor = args.GetFailuresAccessor()
-        accessor.DeleteAllWarnings()
+        if accessor is None:
+            return
+        if hasattr(accessor, "IsValidObject") and not accessor.IsValidObject:
+            return
+        if hasattr(accessor, "IsActive") and not accessor.IsActive():
+            return
+
+        if _active_call_mode in ("write", "dry_run") and hasattr(accessor, "GetFailureMessages"):
+            for msg in list(accessor.GetFailureMessages()):
+                sev = msg.GetSeverity()
+                if sev == FailureSeverity.Warning:
+                    try:
+                        desc = str(msg.GetDescriptionText() or "")
+                    except Exception:
+                        desc = ""
+                    try:
+                        el_ids = [_extract_element_id_int(eid) for eid in msg.GetFailingElementIds()]
+                    except Exception:
+                        el_ids = []
+                    _captured_warnings.append({"description": desc, "element_ids": el_ids})
+                    accessor.DeleteWarning(msg)
+        else:
+            accessor.DeleteAllWarnings()
+
         if accessor.GetSeverity() == FailureSeverity.Error:
             args.SetProcessingResult(FailureProcessingResult.ProceedWithRollBack)
     except Exception:

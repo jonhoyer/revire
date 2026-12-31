@@ -6,33 +6,43 @@ import os
 import sys
 
 from revit_wire.packaging import (
+    LOCKFILE_NAME,
     ResolvedTarget,
     build_pip_install_cmd,
+    compute_bytes_sha256,
     compute_deps_hash,
     compute_file_sha256,
     compute_manifest_hash,
     compute_project_manifest,
     discover_package_entry,
     discover_project_dependencies,
+    discover_project_lockfile,
     discover_venv_pypi_packages,
+    ensure_cached_wheelhouse_bundle,
     ensure_cached_wheelhouse_zip,
+    fetch_and_cache_forgejo_repo,
     fetch_and_cache_github_repo,
     find_client_distribution_spec,
     find_package_root_parent,
     find_project_root,
     get_cache_root,
     get_client_site_packages,
+    get_configured_forgejo_hosts,
     get_local_runtime_info,
+    is_forgejo_url,
+    is_git_repo_url,
     is_github_url,
     is_valid_module_name,
     is_virtual_environment,
     is_within_project_root,
     iter_project_files,
     normalize_dependency_list,
+    parse_forgejo_url,
     parse_github_url,
     parse_pyproject,
     parse_pyproject_text,
     parse_requirements_txt,
+    resolve_forgejo_commit_sha,
     resolve_target,
     run_wheelhouse_install,
     split_bare_comma_shorthand,
@@ -136,14 +146,17 @@ def stage_dependencies(
     server_py_ver,
     server_platform,
     force=False,
+    lockfile_path=None,
 ):
-    """Stage `dependencies` into `<project_root>/.revit-rpc/site-packages`."""
+    """Stage `dependencies` (or `requirements.lock`) into `<project_root>/.revit-rpc/site-packages`."""
+    extra_kw = {"lockfile_path": lockfile_path} if lockfile_path is not None else {}
     return stage_dependencies_dir(
         project_root,
         dependencies,
         server_py_ver,
         server_platform,
         force=force,
+        **extra_kw,
     )
 
 
@@ -157,13 +170,14 @@ def ensure_dependencies(
     extra_dependencies=None,
     server_runtime_info=None,
 ):
-    """Discover dependencies in `project_root` and stage them for the target server runtime."""
+    """Discover dependencies (or `requirements.lock`) in `project_root` and stage them for the target server runtime."""
     deps = discover_project_dependencies(project_root) if project_root else []
+    lockfile_path = discover_project_lockfile(project_root) if project_root else None
     if extra_dependencies:
         for extra in extra_dependencies:
             if extra and extra not in deps:
                 deps.append(extra)
-    if not deps:
+    if not deps and not lockfile_path:
         return None
 
     if server_runtime_info is not None:
@@ -178,39 +192,50 @@ def ensure_dependencies(
         server_py_ver,
         server_platform,
         force=force,
+        lockfile_path=lockfile_path,
     )
 
 
 __all__ = [
+    "LOCKFILE_NAME",
     "ResolvedTarget",
     "build_pip_install_cmd",
+    "compute_bytes_sha256",
     "compute_deps_hash",
     "compute_file_sha256",
     "compute_manifest_hash",
     "compute_project_manifest",
     "discover_package_entry",
     "discover_project_dependencies",
+    "discover_project_lockfile",
     "discover_venv_pypi_packages",
+    "ensure_cached_wheelhouse_bundle",
     "ensure_cached_wheelhouse_zip",
     "ensure_dependencies",
+    "fetch_and_cache_forgejo_repo",
     "fetch_and_cache_github_repo",
     "find_client_distribution_spec",
     "find_package_root_parent",
     "find_project_root",
     "get_cache_root",
     "get_client_site_packages",
+    "get_configured_forgejo_hosts",
     "get_local_runtime_info",
     "get_server_runtime_info",
+    "is_forgejo_url",
+    "is_git_repo_url",
     "is_github_url",
     "is_valid_module_name",
     "is_virtual_environment",
     "is_within_project_root",
     "iter_project_files",
     "normalize_dependency_list",
+    "parse_forgejo_url",
     "parse_github_url",
     "parse_pyproject",
     "parse_pyproject_text",
     "parse_requirements_txt",
+    "resolve_forgejo_commit_sha",
     "resolve_target",
     "run_wheelhouse_install",
     "split_bare_comma_shorthand",

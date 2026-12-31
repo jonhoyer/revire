@@ -23,6 +23,13 @@ from .utils import ensure_valid_std_streams
 
 _STARTUP_MODULES = globals().get("_STARTUP_MODULES") or frozenset(sys.modules)
 _REGISTERED_DLL_DIRS = globals().get("_REGISTERED_DLL_DIRS") or {}
+_REGISTERED_DEP_SITE_DIRS = globals().get("_REGISTERED_DEP_SITE_DIRS") or set()
+
+
+def _is_cached_deps_site_packages(norm_path):
+    """Return True if `norm_path` is a staged `<cache_root>/deps/<hash>/site-packages` directory."""
+    parts = [p.lower() for p in os.path.normpath(norm_path).split(os.sep) if p]
+    return len(parts) >= 3 and parts[-1] in ("site-packages", "dist-packages") and parts[-3] == "deps"
 
 
 def _installed_dirs():
@@ -82,15 +89,39 @@ def _ensure_sys_path(path):
 
 
 def register_paths(paths):
-    """Register additional project or site-packages directories on `sys.path`."""
+    """Register additional project or site-packages directories on `sys.path`, pruning stale cached wheelhouses."""
     if not paths:
         return
+
+    incoming_norm = {
+        os.path.normcase(os.path.abspath(p))
+        for p in paths
+        if p and os.path.isdir(os.path.abspath(p))
+    }
+    incoming_dep_dirs = {p for p in incoming_norm if _is_cached_deps_site_packages(p)}
+    if incoming_dep_dirs or _REGISTERED_DEP_SITE_DIRS:
+        stale_dep_dirs = {
+            p
+            for p in list(_REGISTERED_DEP_SITE_DIRS)
+            if p not in incoming_norm
+        }
+        if stale_dep_dirs:
+            sys.path[:] = [
+                existing
+                for existing in sys.path
+                if os.path.normcase(os.path.abspath(existing)) not in stale_dep_dirs
+            ]
+            _REGISTERED_DEP_SITE_DIRS.difference_update(stale_dep_dirs)
+
     for raw_path in reversed(paths):
         if not raw_path:
             continue
         norm_path = os.path.abspath(raw_path)
         if not os.path.isdir(norm_path):
             continue
+        norm_key = os.path.normcase(norm_path)
+        if _is_cached_deps_site_packages(norm_path):
+            _REGISTERED_DEP_SITE_DIRS.add(norm_key)
         if os.path.basename(norm_path).lower() in ("site-packages", "dist-packages"):
             site.addsitedir(norm_path)
             if hasattr(os, "add_dll_directory"):
