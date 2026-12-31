@@ -1,6 +1,6 @@
 """
 aps-wire: Lightweight Autodesk Platform Services (APS) OAuth (2LO/3LO OS keychain),
-HTTP retry transport, Object Storage Service (OSS), and ACC/Forma URL helpers.
+HTTP retry transport, Object Storage Service (OSS), Model Derivative, and ACC/Forma URL helpers.
 """
 __version__ = "1.1.0"
 
@@ -19,6 +19,7 @@ from .auth import (
     DEFAULT_CALLBACK_URL,
     KEYRING_SERVICE,
     LEGACY_KEYRING_SERVICES,
+    MD_BASE_URL,
     OSS_BASE_URL,
     TOKEN_CACHE_OBJECT_KEY,
     api_request,
@@ -35,6 +36,15 @@ from .auth import (
     resolve_aps_credentials,
 )
 from .cli import cli_main
+from .derivative import (
+    decode_derivative_urn,
+    download_derivative,
+    download_derivative_bytes,
+    encode_derivative_urn,
+    get_derivative_base_path,
+    get_signed_derivative_download,
+    infer_derivative_region,
+)
 from .oss import (
     compute_file_sha256,
     download_bytes_from_oss,
@@ -60,6 +70,7 @@ __all__ = [
     "DEFAULT_CALLBACK_URL",
     "KEYRING_SERVICE",
     "LEGACY_KEYRING_SERVICES",
+    "MD_BASE_URL",
     "OSS_BASE_URL",
     "TOKEN_CACHE_OBJECT_KEY",
     "api_request",
@@ -68,8 +79,12 @@ __all__ = [
     "cli_main",
     "compute_file_sha256",
     "configure_credentials",
+    "decode_derivative_urn",
     "download_bytes_from_oss",
+    "download_derivative",
+    "download_derivative_bytes",
     "download_from_oss",
+    "encode_derivative_urn",
     "ensure_bucket",
     "ensure_oss_file_cached",
     "ensure_oss_script_cached",
@@ -79,8 +94,11 @@ __all__ = [
     "get_access_token",
     "get_aps_headers",
     "get_cache_root",
+    "get_derivative_base_path",
+    "get_signed_derivative_download",
     "get_signed_s3_download_url",
     "get_state_bucket_key",
+    "infer_derivative_region",
     "is_cloud_model_input",
     "is_headless_environment",
     "load_dotenv",

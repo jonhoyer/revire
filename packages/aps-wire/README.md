@@ -1,6 +1,6 @@
 # `aps-wire`
 
-Lightweight, zero-bundle Autodesk Platform Services (APS) OAuth (2-legged & app-scoped 3-legged OS keychain), HTTP retry transport (`aps_request`), Object Storage Service (OSS), and Autodesk Construction Cloud (ACC) / Autodesk Docs / Forma URL helpers (`Python >= 3.10`, single runtime dependency: `keyring`).
+Lightweight, zero-bundle Autodesk Platform Services (APS) OAuth (2-legged & app-scoped 3-legged OS keychain), HTTP retry transport (`aps_request`), Object Storage Service (OSS), Model Derivative (`signedcookies` CloudFront downloads & regional URN helpers), and Autodesk Construction Cloud (ACC) / Autodesk Docs / Forma URL helpers (`Python >= 3.10`, single runtime dependency: `keyring`).
 
 Part of the **[`revire`](https://github.com/jonhoyer/revire)** monorepo — powers standalone ACC / Forma / Model Derivative scripts as well as [`revit-da-runner`](https://pypi.org/project/revit-da-runner/).
 
@@ -14,9 +14,10 @@ Part of the **[`revire`](https://github.com/jonhoyer/revire)** monorepo — powe
   * 3-legged (`auth="3lo"`): `"data:read data:write"` (no `code:all` required, so pure ACC/Forma apps without Design Automation enabled never hit `invalid_scope`).
   * 2-legged (`auth="2lo"`): `"data:read data:write bucket:create bucket:read"`.
   * Configurable per call via `scopes=...`; cached 3-legged tokens automatically preserve wider grants and only prompt a browser re-login when new wider scopes are requested.
-* **ACC / BIM 360 / Forma URL & OSS Helpers:**
+* **ACC / BIM 360 / Forma, Model Derivative & OSS Helpers:**
   * `parse_acc_url(url_or_id)` extracts bare `project_id`, `b.`-prefixed `b_project_id`, `region` (`"US"` | `"EMEA"`), and `entity_urn`.
   * `fetch_dm_version_data(...)` and `resolve_acc_download_url(...)` resolve Autodesk Docs / Forma files to Data Management metadata and pre-signed S3 download URLs.
+  * `encode_derivative_urn(...)`, `decode_derivative_urn(...)`, `get_derivative_base_path(...)`, and `download_derivative(...)` / `download_derivative_bytes(...)` handle Model Derivative unpadded Base64url URNs, `US`/`EMEA`/`AUS` regional routing, and CloudFront `signedcookies` downloads.
   * Pure-stdlib content-addressed SHA-256 OSS helpers (`ensure_bucket`, `upload_bytes_to_oss`, `download_bytes_from_oss`, `ensure_oss_file_cached`, `ensure_oss_script_cached`).
 
 ## Installation & One-Time Setup
@@ -62,4 +63,11 @@ status, created = aps_request(
 
 # 2-legged APS request (e.g. OSS / Model Derivative)
 status, buckets = aps_request("GET", "/oss/v2/buckets", auth="2lo")
+
+# Model Derivative manifest + CloudFront `signedcookies` download (auto-routes US vs EMEA)
+from aps_wire import download_derivative, encode_derivative_urn, get_derivative_base_path
+
+urn = encode_derivative_urn("urn:adsk.wipemea:fs.file:vf.example?version=1")
+_, manifest = aps_request("GET", f"{get_derivative_base_path(urn=urn)}/{urn}/manifest", auth="2lo")
+download_derivative(urn, derivative_urn, "output.pdf", auth="2lo")
 ```

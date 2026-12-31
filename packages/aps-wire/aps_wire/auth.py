@@ -33,6 +33,7 @@ except ImportError:
 
 APS_BASE_URL = "https://developer.api.autodesk.com"
 DA_BASE_URL = f"{APS_BASE_URL}/da/us-east/v3"
+MD_BASE_URL = f"{APS_BASE_URL}/modelderivative/v2"
 OSS_BASE_URL = f"{APS_BASE_URL}/oss/v2"
 DATA_V1_URL = f"{APS_BASE_URL}/data/v1"
 
@@ -270,13 +271,15 @@ def api_request(
     headers=None,
     retries=None,
     timeout=60,
+    return_headers=False,
 ):
     """
-    Execute an HTTP request against APS or S3.
+    Execute an HTTP request against APS or S3/CloudFront.
     Idempotent methods (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) default to 4 attempts,
     retrying transient HTTP statuses (`429`, `502`, `503`, `504`, plus `500` on `GET`/`HEAD`)
     and transport drops with `Retry-After` / exponential backoff.
     Non-idempotent submissions and single-use credential exchanges (`POST`) default to 1 attempt.
+    When `return_headers=True`, returns `(status, body, response_headers)`.
     """
     upper_method = str(method).upper()
     is_idempotent = upper_method in _IDEMPOTENT_METHODS
@@ -296,30 +299,35 @@ def api_request(
         req = urllib.request.Request(url, data=data, headers=req_headers, method=upper_method)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp_hdrs = resp.headers
                 raw = resp.read()
                 if not raw:
-                    return resp.status, None
-                content_type = resp.headers.get("Content-Type", "")
-                if "application/json" in content_type or "application/vnd.api+json" in content_type:
-                    return resp.status, json.loads(raw.decode("utf-8"))
-                try:
-                    return resp.status, json.loads(raw.decode("utf-8"))
-                except Exception:
-                    return resp.status, raw
+                    parsed = None
+                else:
+                    content_type = resp_hdrs.get("Content-Type", "")
+                    if "application/json" in content_type or "application/vnd.api+json" in content_type:
+                        parsed = json.loads(raw.decode("utf-8"))
+                    else:
+                        try:
+                            parsed = json.loads(raw.decode("utf-8"))
+                        except Exception:
+                            parsed = raw
+                return (resp.status, parsed, resp_hdrs) if return_headers else (resp.status, parsed)
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
+            err_hdrs = getattr(e, "headers", None)
             retryable_status = e.code in (429, 502, 503, 504) or (
                 e.code == 500 and upper_method in ("GET", "HEAD")
             )
             if is_idempotent and retryable_status and attempt < max_attempts - 1:
-                wait_s = _compute_retry_delay(attempt, getattr(e, "headers", None))
+                wait_s = _compute_retry_delay(attempt, err_hdrs)
                 print(
                     f"   [HTTP {e.code} on {upper_method} {url}; retrying in {wait_s}s...]",
                     file=sys.stderr,
                 )
                 time.sleep(wait_s)
                 continue
-            return e.code, err_body
+            return (e.code, err_body, err_hdrs) if return_headers else (e.code, err_body)
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
             if is_idempotent and attempt < max_attempts - 1:
                 wait_s = _compute_retry_delay(attempt)
@@ -928,6 +936,7 @@ def aps_request(
     client_secret=None,
     retries=None,
     timeout=60,
+    return_headers=False,
 ):
     """
     One-call APS HTTP request helper:
@@ -935,6 +944,7 @@ def aps_request(
       - Encodes optional `params={...}` query parameters and `json_body={...}`.
       - Authenticates via `auth='3lo'` (default) or `auth='2lo'` using OS keychain / env credentials.
       - Automatically refreshes a cached token and retries once on `401 Unauthorized`.
+      - When `return_headers=True`, returns `(status, body, response_headers)`.
     """
     full_url = _build_aps_url(url_or_path, params=params)
     caller_has_auth_hdr = bool(
@@ -960,7 +970,8 @@ def aps_request(
         )
     )
 
-    status, resp = api_request(
+    extra_kw = {"return_headers": True} if return_headers else {}
+    res = api_request(
         method,
         full_url,
         token=token,
@@ -969,13 +980,14 @@ def aps_request(
         headers=req_headers,
         retries=retries,
         timeout=timeout,
+        **extra_kw,
     )
 
-    if status == 401 and managed_auth:
+    if res[0] == 401 and managed_auth:
         if auth_mode in ("3lo", "3legged", "three_legged") and os.environ.get(
             "APS_THREE_LEGGED_TOKEN", ""
         ).strip():
-            return status, resp
+            return res
         refreshed_headers = get_aps_headers(
             auth=auth,
             scopes=scopes,
@@ -984,7 +996,7 @@ def aps_request(
             extra_headers=headers,
             force_refresh=True,
         )
-        status, resp = api_request(
+        res = api_request(
             method,
             full_url,
             token=None,
@@ -993,6 +1005,7 @@ def aps_request(
             headers=refreshed_headers,
             retries=retries,
             timeout=timeout,
+            **extra_kw,
         )
 
-    return status, resp
+    return res

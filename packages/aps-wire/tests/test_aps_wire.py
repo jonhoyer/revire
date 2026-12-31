@@ -521,3 +521,121 @@ def test_cli_version_login_and_sync_token(monkeypatch, capsys):
     cli_main(["--sync-token"])
     assert recorded["sync_to_cloud"] is True
     assert recorded["scopes"] == DEFAULT_3LO_SCOPES
+
+
+def test_model_derivative_urn_encoding_region_routing_and_signedcookies_download(tmp_path, monkeypatch):
+    from aps_wire import (
+        decode_derivative_urn,
+        derivative,
+        download_derivative,
+        download_derivative_bytes,
+        encode_derivative_urn,
+        get_derivative_base_path,
+        get_signed_derivative_download,
+        infer_derivative_region,
+    )
+
+    raw_emea = "urn:adsk.wipemea:fs.file:vf.iCZUUWkcQnGcDSxppmapHw?version=1"
+    encoded_emea = encode_derivative_urn(raw_emea)
+    assert "=" not in encoded_emea
+    assert "+" not in encoded_emea and "/" not in encoded_emea
+    # Idempotent on already-encoded base64url AND standard padded base64
+    assert encode_derivative_urn(encoded_emea) == encoded_emea
+    std_b64 = "dXJuOmFkc2sud2lwZW1lYTpmcy5maWxlOnZmLmlDWlVVV2tjUW5HY0RTeHBwbWFwSHc/dmVyc2lvbj0x=="
+    assert encode_derivative_urn(std_b64) == encoded_emea
+    assert decode_derivative_urn(encoded_emea) == raw_emea
+    assert decode_derivative_urn(raw_emea) == raw_emea
+
+    with pytest.raises(ValueError):
+        encode_derivative_urn("https://not-a-urn.example/file.rvt")
+    with pytest.raises(ValueError):
+        encode_derivative_urn("")
+
+    # Region inference from both raw & base64-encoded URNs + explicit overrides
+    assert infer_derivative_region(raw_emea) == "EMEA"
+    assert infer_derivative_region(encoded_emea) == "EMEA"
+    assert infer_derivative_region("urn:adsk.wipapac:fs.file:vf.1?version=1") == "AUS"
+    assert infer_derivative_region("urn:adsk.objects:os.object:bkt/model.rvt") == "US"
+    assert infer_derivative_region("urn:adsk.objects:os.object:bkt/model.rvt", region="eu") == "EMEA"
+    assert infer_derivative_region("urn:adsk.objects:os.object:bkt/model.rvt", region="apac") == "AUS"
+    assert infer_derivative_region("urn:adsk.objects:os.object:bkt/model.rvt", region="deu") == "DEU"
+
+    assert get_derivative_base_path(urn=encoded_emea) == "/modelderivative/v2/regions/eu/designdata"
+    assert get_derivative_base_path(region="AUS") == "/modelderivative/v2/regions/aus/designdata"
+    assert get_derivative_base_path(region="US") == "/modelderivative/v2/designdata"
+    assert get_derivative_base_path(region="DEU") == "/modelderivative/v2/designdata"
+
+    # End-to-end `signedcookies` (with 401 refresh + Set-Cookie extraction) -> CloudFront binary download
+    deriv_child_urn = (
+        f"urn:adsk.viewing:fs.file:{encoded_emea}/output/Resource/Plan/guid-1/pdf/Sheet_1.pdf"
+    )
+    cookie_hdrs = Message()
+    cookie_hdrs.add_header("Content-Type", "application/json")
+    cookie_hdrs.add_header("Set-Cookie", "CloudFront-Policy=POL123; Path=/; Secure; HttpOnly")
+    cookie_hdrs.add_header("Set-Cookie", "CloudFront-Key-Pair-Id=KEY456; Path=/; Secure")
+    cookie_hdrs.add_header("Set-Cookie", "CloudFront-Signature=SIG789; Path=/; Secure")
+
+    class FakeResp:
+        def __init__(self, status, raw_bytes, headers):
+            self.status = status
+            self._raw = raw_bytes
+            self.headers = headers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self._raw
+
+    http_calls = []
+
+    def fake_urlopen(req, timeout=60):
+        hdr_map = {k.lower(): v for k, v in req.header_items()}
+        http_calls.append((req.get_method(), req.full_url, hdr_map, timeout))
+        if "/signedcookies" in req.full_url:
+            if hdr_map.get("authorization") == "Bearer stale_2lo":
+                err_hdrs = Message()
+                raise urllib.error.HTTPError(
+                    req.full_url, 401, "Unauthorized", err_hdrs, io.BytesIO(b"expired")
+                )
+            assert hdr_map.get("authorization") == "Bearer fresh_2lo"
+            assert hdr_map.get("region") == "EMEA"
+            body = json.dumps(
+                {"url": "https://cdn.derivative.autodesk.com/output/Sheet_1.pdf", "size": 12, "etag": "e1"}
+            ).encode("utf-8")
+            return FakeResp(200, body, cookie_hdrs)
+        if req.full_url == "https://cdn.derivative.autodesk.com/output/Sheet_1.pdf":
+            pdf_hdrs = Message()
+            pdf_hdrs.add_header("Content-Type", "application/pdf")
+            return FakeResp(200, b"%PDF-1.6\nEOF", pdf_hdrs)
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(
+        auth,
+        "get_access_token",
+        lambda client_id=None, client_secret=None, scopes=None, force_refresh=False: (
+            "fresh_2lo" if force_refresh else "stale_2lo"
+        ),
+    )
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        signed_info = get_signed_derivative_download(encoded_emea, deriv_child_urn, auth="2lo")
+        assert signed_info["cookies"] == (
+            "CloudFront-Policy=POL123; CloudFront-Key-Pair-Id=KEY456; CloudFront-Signature=SIG789"
+        )
+        out_pdf = tmp_path / "exports" / "Sheet_1.pdf"
+        raw_pdf = download_derivative(encoded_emea, deriv_child_urn, str(out_pdf), auth="2lo")
+
+    assert raw_pdf == b"%PDF-1.6\nEOF"
+    assert out_pdf.read_bytes() == b"%PDF-1.6\nEOF"
+    # Verify EMEA path + CloudFront Cookie header + 300s download timeout
+    assert "/modelderivative/v2/regions/eu/designdata/" in http_calls[0][1]
+    cdn_call = [c for c in http_calls if c[1].startswith("https://cdn.derivative.autodesk.com/")][-1]
+    assert cdn_call[2]["cookie"] == (
+        "CloudFront-Policy=POL123; CloudFront-Key-Pair-Id=KEY456; CloudFront-Signature=SIG789"
+    )
+    assert "authorization" not in cdn_call[2]
+    assert cdn_call[3] == 300

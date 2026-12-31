@@ -9,10 +9,10 @@ Extracted the standalone **`aps-wire`** package for lightweight Autodesk Platfor
 ### Added
 * **`aps-wire` (`1.1.0`):**
   * Standalone, zero-bundle APS transport and OAuth package (`Python >= 3.10`, single runtime dependency: `keyring`) with CLI `aps-wire` (`--configure`, `--login`, `--sync-token`, `--version`).
-  * One-call `aps_request(...)` and `get_aps_headers(...)` supporting relative APS endpoint paths (`/construction/...`), query `params={...}`, `auth="3lo"` (default) or `auth="2lo"`, automatic one-time token refresh on `401 Unauthorized`, and idempotency-aware `429`/`5xx` retry backoff.
+  * One-call `aps_request(...)` and `get_aps_headers(...)` supporting relative APS endpoint paths (`/construction/...`), query `params={...}`, `return_headers=True`, `auth="3lo"` (default) or `auth="2lo"`, automatic one-time token refresh on `401 Unauthorized`, and idempotency-aware `429`/`5xx` retry backoff.
   * Quiet library execution with thread-safe in-memory 2-legged token caching per `(client_id, scopes)` and ACC/Forma-safe default scopes (`"data:read data:write"` for 3LO; `"data:read data:write bucket:create bucket:read"` for 2LO, omitting `code:all`).
   * Zero-friction keychain migration: reads primary `keyring` service `"aps-wire"` with transparent fallback to `"revit-da-runner"`, preserving wider scope grants across single-use 3-legged refresh rotations.
-  * Pure-stdlib SHA-256 OSS helpers (`aps_wire.oss`) and ACC / BIM 360 / Forma helpers (`parse_acc_url`, `fetch_dm_version_data`, `resolve_acc_download_url`).
+  * Pure-stdlib SHA-256 OSS helpers (`aps_wire.oss`), Model Derivative v2 wire primitives (`encode_derivative_urn`, `decode_derivative_urn`, `get_derivative_base_path`, `get_signed_derivative_download`, `download_derivative_bytes`, `download_derivative` via CloudFront `signedcookies`), and ACC / BIM 360 / Forma helpers (`parse_acc_url`, `fetch_dm_version_data`, `resolve_acc_download_url`).
 
 ### Changed & Fixed
 * **`revit-da-runner` (`1.1.0`):**

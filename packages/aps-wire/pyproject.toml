@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aps-wire"
 version = "1.1.0"
-description = "Lightweight Autodesk Platform Services (APS) OAuth (2LO/3LO OS keychain), HTTP retry transport, Object Storage Service (OSS), and ACC/Forma URL helpers."
+description = "Lightweight Autodesk Platform Services (APS) OAuth (2LO/3LO OS keychain), HTTP retry transport, Object Storage Service (OSS), Model Derivative, and ACC/Forma URL helpers."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -21,6 +21,7 @@ keywords = [
     "autodesk-construction-cloud",
     "forma",
     "bim360",
+    "model-derivative",
     "oss",
     "revit",
     "bim",
